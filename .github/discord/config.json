@@ -1,0 +1,13 @@
+{
+  "timezone": "Asia/Tokyo",
+  "users": {},
+  "reviewers": {
+    "*": []
+  },
+  "autoRequestReviewers": true,
+  "pushBranches": [
+    "*"
+  ],
+  "ignoreBots": true,
+  "staleHours": 24
+}
