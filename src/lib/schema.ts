@@ -1,0 +1,58 @@
+import { z } from "zod";
+
+/**
+ * 全員共通のデータの形（フロント・音声・バックエンドで共有）
+ * ここを変えるときは、Discordで全員に相談してから！
+ */
+
+/** 矢印の種類（関係性）。AIにはこの中から選ばせる */
+export const RelationType = z.enum(["cause", "example", "supplement", "contrast"]);
+export type RelationType = z.infer<typeof RelationType>;
+
+/** 画面に出す名前（cause は from=原因 → to=結果 の向きで「原因・結果」を表す） */
+export const RELATION_LABELS: Record<RelationType, string> = {
+  cause: "因果",
+  example: "具体例",
+  supplement: "補足",
+  contrast: "対比",
+};
+
+export const RELATION_COLORS: Record<RelationType, string> = {
+  cause: "#1f6feb",
+  example: "#f08c00",
+  supplement: "#2f9e44",
+  contrast: "#e03131",
+};
+
+/** 付箋 */
+export const Card = z.object({
+  id: z.string(),
+  text: z.string().min(1), // AIが要約した内容（付箋に表示する文）
+  source: z.string(), // 元の文字起こし
+  createdAt: z.number(), // 作られた時刻（ミリ秒）
+});
+export type Card = z.infer<typeof Card>;
+
+/** 矢印 */
+export const Link = z.object({
+  id: z.string(),
+  from: z.string(), // 矢印の根元の付箋ID
+  to: z.string(), // 矢印の先の付箋ID
+  type: RelationType,
+  status: z.enum(["proposed", "confirmed"]), // proposed=AIの提案（点線） / confirmed=確定（実線）
+});
+export type Link = z.infer<typeof Link>;
+
+/** POST /api/analyze に送るもの */
+export const AnalyzeRequest = z.object({
+  chunk: z.string().min(1).max(5000), // 区切った文字起こし
+  recentCards: z.array(Card.pick({ id: true, text: true })).max(20), // 関係を判断するための既存の付箋
+});
+export type AnalyzeRequest = z.infer<typeof AnalyzeRequest>;
+
+/** POST /api/analyze から返ってくるもの */
+export const AnalyzeResponse = z.object({
+  cards: z.array(Card), // 新しい付箋
+  links: z.array(Link), // 新しい矢印（既存の付箋とつないでもOK）
+});
+export type AnalyzeResponse = z.infer<typeof AnalyzeResponse>;
