@@ -145,20 +145,6 @@ const handlers = {
       }],
     };
   },
-
-  async commit_comment() {
-    const { comment } = p;
-    return {
-      embeds: [{
-        author: senderAuthor(),
-        title: `💬 コミットへのコメント: ${comment.commit_id.slice(0, 7)}`,
-        url: comment.html_url,
-        description: cut(comment.body, 1000),
-        color: COLOR.blue,
-        footer: { text: repoName },
-      }],
-    };
-  },
 };
 
 if (config.ignoreBots && p.sender?.type === 'Bot') {

@@ -11,7 +11,6 @@ on:
     types: [created]
   issue_comment:
     types: [created]
-  commit_comment:
 
 permissions:
   contents: read
