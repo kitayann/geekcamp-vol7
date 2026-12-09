@@ -6,12 +6,17 @@ import { z } from "zod";
  */
 
 /** 矢印の種類（関係性）。AIにはこの中から選ばせる */
-export const RelationType = z.enum(["cause", "example", "supplement", "contrast"]);
+export const RelationType = z.enum(["cause", "parallel", "example", "supplement", "contrast"]);
 export type RelationType = z.infer<typeof RelationType>;
 
-/** 画面に出す名前（cause は from=原因 → to=結果 の向きで「原因・結果」を表す） */
+/**
+ * 画面に出す名前
+ * - cause は from=原因 → to=結果 の向き
+ * - parallel は向きのない関係（同じ立場で並ぶ話題）。from=先に出た方 → to=後に出た方
+ */
 export const RELATION_LABELS: Record<RelationType, string> = {
   cause: "因果",
+  parallel: "並列",
   example: "具体例",
   supplement: "補足",
   contrast: "対比",
@@ -19,6 +24,7 @@ export const RELATION_LABELS: Record<RelationType, string> = {
 
 export const RELATION_COLORS: Record<RelationType, string> = {
   cause: "#1f6feb",
+  parallel: "#7048e8",
   example: "#f08c00",
   supplement: "#2f9e44",
   contrast: "#e03131",
@@ -56,3 +62,12 @@ export const AnalyzeResponse = z.object({
   links: z.array(Link), // 新しい矢印（既存の付箋とつないでもOK）
 });
 export type AnalyzeResponse = z.infer<typeof AnalyzeResponse>;
+
+/** POST /api/transcribe から返ってくるもの（録音ファイルの文字起こし） */
+export const TranscribeResponse = z.object({
+  sentences: z.array(z.string().min(1)), // 句読点付きの文のならび
+});
+export type TranscribeResponse = z.infer<typeof TranscribeResponse>;
+
+/** 文字起こしできるファイルの上限（Geminiのファイル上限に合わせる） */
+export const MAX_AUDIO_BYTES = 100 * 1024 * 1024;
