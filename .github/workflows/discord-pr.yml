@@ -1,0 +1,21 @@
+name: Discord PR通知
+
+# PRが作られたときだけ、Discordに通知する
+on:
+  pull_request:
+    types: [opened]
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/discord
+      - name: Discordに通知
+        run: node .github/discord/notify-pr.mjs
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
