@@ -6,17 +6,12 @@ import { z } from "zod";
  */
 
 /** 矢印の種類（関係性）。AIにはこの中から選ばせる */
-export const RelationType = z.enum(["cause", "parallel", "example", "supplement", "contrast"]);
+export const RelationType = z.enum(["cause", "example", "supplement", "contrast"]);
 export type RelationType = z.infer<typeof RelationType>;
 
-/**
- * 画面に出す名前
- * - cause は from=原因 → to=結果 の向き
- * - parallel は向きのない関係（同じ立場で並ぶ話題）。from=先に出た方 → to=後に出た方
- */
+/** 画面に出す名前（cause は from=原因 → to=結果 の向きで「原因・結果」を表す） */
 export const RELATION_LABELS: Record<RelationType, string> = {
   cause: "因果",
-  parallel: "並列",
   example: "具体例",
   supplement: "補足",
   contrast: "対比",
@@ -24,7 +19,6 @@ export const RELATION_LABELS: Record<RelationType, string> = {
 
 export const RELATION_COLORS: Record<RelationType, string> = {
   cause: "#1f6feb",
-  parallel: "#7048e8",
   example: "#f08c00",
   supplement: "#2f9e44",
   contrast: "#e03131",

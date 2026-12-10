@@ -40,6 +40,5 @@ function guess(text: string): { type: RelationType; newIsFrom: boolean } {
   if (/その結果|だから|そのため|したがって|なので/.test(text)) return { type: "cause", newIsFrom: false }; // 新しい文が結果
   if (/例えば|たとえば|具体的には|実際に/.test(text)) return { type: "example", newIsFrom: true };
   if (/しかし|一方で|でも|逆に|ただし/.test(text)) return { type: "contrast", newIsFrom: true };
-  if (/^(また|同様に|次に|さらに|もう一つ|2つ目|二つ目|それから)/.test(text)) return { type: "parallel", newIsFrom: false }; // 先の文 → 新しい文
   return { type: "supplement", newIsFrom: true };
 }

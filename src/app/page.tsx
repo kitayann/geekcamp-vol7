@@ -335,7 +335,6 @@ function RelationList({ cards, links }: { cards: Card[]; links: Link[] }) {
         const to = text.get(l.to) ?? "？";
         const sentence = {
           cause: [from, "→ だから →", to],
-          parallel: [from, "／", to],
           example: [to, "の例：", from],
           supplement: [to, "の補足：", from],
           contrast: [from, "⇔", to],

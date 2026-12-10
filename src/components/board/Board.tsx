@@ -31,7 +31,7 @@ import {
  * - Dagre で関係に応じて自動配置する
  *   - 因果：原因が上、結果が下
  *   - 具体例・補足：説明される側が上、具体例・補足が下
- *   - 並列・対比：同じ段に横並び
+ *   - 対比：同じ段に横並び
  *
  * TODO(フロント担当):
  *   - 点線の矢印（AIの提案）をクリックで確定・修正できるようにする
@@ -39,7 +39,7 @@ import {
  */
 
 const CARD_WIDTH = 220;
-const SIDE_BY_SIDE: RelationType[] = ["parallel", "contrast"];
+const SIDE_BY_SIDE: RelationType[] = ["contrast"];
 
 /** 文字数から付箋の高さをざっくり見積もる（1行およそ14文字） */
 const cardHeight = (text: string) => 28 + Math.ceil(text.length / 14) * 21;
@@ -113,8 +113,7 @@ export function Board({ cards, links }: { cards: Card[]; links: Link[] }) {
             strokeWidth: 2,
             strokeDasharray: l.status === "proposed" ? "6 5" : undefined,
           },
-          // 並列は向きのない関係なので矢じりを付けない
-          markerEnd: l.type === "parallel" ? undefined : { type: MarkerType.ArrowClosed, color },
+          markerEnd: { type: MarkerType.ArrowClosed, color },
         };
       }),
     [links, positions],

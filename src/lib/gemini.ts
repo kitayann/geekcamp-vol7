@@ -84,10 +84,12 @@ const ANALYZE_INSTRUCTION = `あなたは講義や会議の聞き取りを手伝
 # 関係（links）
 新しい付箋どうし、または新しい付箋と既存の付箋（recentCards）の間に、はっきりした関係があるときだけ矢印を引く。
 - cause: 因果。from が原因・理由、to が結果・結論。「〜だから」「その結果」「なぜなら」など。
-- parallel: 並列。同じ問いに対する答えや、同じ立場で並ぶ項目（「まず/次に」「また」「1つ目/2つ目」「AもBも」）。from は先に出た方。
 - example: 具体例。from が具体例、to が説明される一般論。
 - supplement: 補足。from が to を詳しくする・条件を付け足す。
 - contrast: 対比。from と to が反対・比較の関係（「しかし」「一方で」）。
+- 各矢印の reading には、from と to の付箋の内容で関係を一文にしたものを書く（向きの確認用）。
+  cause なら「（from の内容）だから（to の内容）」、example なら「（from）は（to）の例」、
+  supplement なら「（from）は（to）の補足」、contrast なら「（from）に対して（to）」。一文が不自然なら from と to を入れ替える。
 - 1枚の付箋から出る矢印は多くても2本。迷うものは引かない。
 - 既存の付箋を指すときは recentCards の id をそのまま使う。
 
@@ -102,7 +104,7 @@ lines は音声認識で文字にした文のならび（0番から）。音声�
 /** Gemini に返してもらう形（idはまだ仮） */
 const GeminiAnalysis = z.object({
   cards: z.array(z.object({ id: z.string(), text: z.string(), source: z.string() })),
-  links: z.array(z.object({ from: z.string(), to: z.string(), type: RelationType })),
+  links: z.array(z.object({ reading: z.string(), from: z.string(), to: z.string(), type: RelationType })),
   corrections: z.array(z.object({ index: z.number().int(), text: z.string() })),
 });
 
@@ -175,7 +177,7 @@ function toResponse(raw: z.infer<typeof GeminiAnalysis>, req: AnalyzeRequest): A
     const to = resolve(l.to);
     if (!from || !to || from === to) continue;
     if (!idMap.has(l.from) && !idMap.has(l.to)) continue; // 既存どうしの矢印は今回は作らない
-    const key = l.type === "parallel" ? [from, to].sort().join("|") : `${from}>${to}`;
+    const key = `${from}>${to}`;
     if (seen.has(key)) continue;
     seen.add(key);
     links.push({ id: `link-${from}-${to}-${l.type}`, from, to, type: l.type, status: "proposed" });
