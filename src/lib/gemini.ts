@@ -1,4 +1,12 @@
-import { createPartFromBase64, createPartFromUri, FileState, GoogleGenAI } from "@google/genai";
+import {
+  ApiError,
+  createPartFromBase64,
+  createPartFromUri,
+  FileState,
+  GoogleGenAI,
+  ThinkingLevel,
+  type GenerateContentParameters,
+} from "@google/genai";
 import { z } from "zod";
 import {
   RelationType,
@@ -15,8 +23,41 @@ import {
  *
  * - GEMINI_API_KEY が無いときは null を返し、呼び出し側でダミー処理に切り替える
  * - モデルは GEMINI_MODEL で変えられる
+ * - 混み合っている（503）・回数制限（429）のときは少し待って再試行し、それでも駄目なら予備のモデルに切り替える
  */
-const MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+// 聞きながら使うので速さ優先（試したところ、文脈理解・補正の結果は上位モデルと同等で、応答は約1秒）
+const MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+const FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || "gemini-3.8-flash";
+
+/** 一時的なエラーかどうか（待てば通る可能性がある） */
+const isTemporary = (e: unknown) => e instanceof ApiError && [429, 500, 503, 504].includes(e.status);
+
+/** Geminiを呼ぶ。一時的なエラーなら予備のモデル、最後にもう一度元のモデルで試す */
+async function generate(ai: GoogleGenAI, params: Omit<GenerateContentParameters, "model">) {
+  const attempts = [MODEL, FALLBACK_MODEL, MODEL];
+  let lastError: unknown;
+  for (const [i, model] of attempts.entries()) {
+    try {
+      // 予備のモデルは考える量の設定に対応していないことがあるので外す
+      const config = model === MODEL ? params.config : { ...params.config, thinkingConfig: undefined };
+      return await ai.models.generateContent({ ...params, config, model });
+    } catch (e) {
+      lastError = e;
+      if (!isTemporary(e)) throw e;
+      console.warn(`[gemini] ${model} が一時的に使えません（${(e as ApiError).status}）。再試行します (${i + 1}/${attempts.length})`);
+      if (i < attempts.length - 1) await new Promise((r) => setTimeout(r, 800 * (i + 1)));
+    }
+  }
+  throw lastError;
+}
+
+/** 画面に出すエラーの文言 */
+export function geminiErrorMessage(e: unknown, fallback: string) {
+  if (e instanceof ApiError && e.status === 429) return "Geminiの利用回数の上限に達しました。少し待ってから試してください";
+  if (isTemporary(e)) return "Geminiが混み合っています。少し待ってから試してください";
+  if (e instanceof ApiError && (e.status === 400 || e.status === 403)) return "GeminiのAPIキーかモデル名が正しくないようです（.env.local を確認）";
+  return fallback;
+}
 
 let client: GoogleGenAI | null = null;
 export function getGemini(): GoogleGenAI | null {
@@ -48,12 +89,21 @@ const ANALYZE_INSTRUCTION = `あなたは講義や会議の聞き取りを手伝
 - supplement: 補足。from が to を詳しくする・条件を付け足す。
 - contrast: 対比。from と to が反対・比較の関係（「しかし」「一方で」）。
 - 1枚の付箋から出る矢印は多くても2本。迷うものは引かない。
-- 既存の付箋を指すときは recentCards の id をそのまま使う。`;
+- 既存の付箋を指すときは recentCards の id をそのまま使う。
+
+# 聞き間違いの補正（corrections）
+lines は音声認識で文字にした文のならび（0番から）。音声認識は同音異義語や似た音の言葉をよく間違える。
+- 前後の文や recentCards の話題から見て、明らかに聞き間違いだと分かる文だけを直し、{ index, text } で返す。
+  例：話題がプログラミングなのに「変数を観戦する」→「変数を宣言する」
+- 直すのは聞き間違えた言葉だけ。言い回しを整えたり、要約したり、内容を足したりしない。
+- 確信が持てないものは直さない。直すものが無ければ corrections は空でよい。
+- 付箋（cards）の text と source は、直したあとの内容をもとに作る。`;
 
 /** Gemini に返してもらう形（idはまだ仮） */
 const GeminiAnalysis = z.object({
   cards: z.array(z.object({ id: z.string(), text: z.string(), source: z.string() })),
   links: z.array(z.object({ from: z.string(), to: z.string(), type: RelationType })),
+  corrections: z.array(z.object({ index: z.number().int(), text: z.string() })),
 });
 
 /** Zod の形を Gemini に渡す JSON Schema にする（Gemini が使わない "$schema" は外す） */
@@ -66,18 +116,40 @@ function jsonSchema(schema: z.ZodType) {
 const ANALYSIS_JSON_SCHEMA = jsonSchema(GeminiAnalysis);
 
 export async function analyzeWithGemini(ai: GoogleGenAI, req: AnalyzeRequest): Promise<AnalyzeResponse> {
-  const response = await ai.models.generateContent({
-    model: MODEL,
-    contents: JSON.stringify({ recentCards: req.recentCards, chunk: req.chunk }, null, 2),
+  const response = await generate(ai, {
+    contents: JSON.stringify({ recentCards: req.recentCards, lines: linesOf(req), chunk: req.chunk }, null, 2),
     config: {
       systemInstruction: ANALYZE_INSTRUCTION,
       responseMimeType: "application/json",
       responseJsonSchema: ANALYSIS_JSON_SCHEMA,
       temperature: 0.2,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }, // 考えすぎると遅いので控えめに（聞きながら使うため）
     },
   });
   const raw = GeminiAnalysis.parse(JSON.parse(response.text ?? "{}"));
   return toResponse(raw, req);
+}
+
+/** chunk を文に分けたもの（画面から lines が来ていればそれを使う） */
+function linesOf(req: AnalyzeRequest): string[] {
+  return req.lines ?? req.chunk.match(/[^。！？!?]+[。！？!?]?/g)?.map((s) => s.trim()).filter(Boolean) ?? [req.chunk];
+}
+
+/**
+ * 補正のうち、使ってよいものだけ残す
+ * - 範囲外の番号・元と同じ文・長さが大きく変わるもの（書き換えすぎ）は捨てる
+ */
+function acceptCorrections(raw: { index: number; text: string }[], lines: string[]) {
+  const seen = new Set<number>();
+  return raw.flatMap(({ index, text }) => {
+    const original = lines[index];
+    const fixed = text.trim();
+    if (original === undefined || !fixed || seen.has(index)) return [];
+    if (fixed.replace(/[。、！？\s]/g, "") === original.replace(/[。、！？\s]/g, "")) return [];
+    if (fixed.length > original.length * 1.6 + 6 || fixed.length < original.length * 0.5) return [];
+    seen.add(index);
+    return [{ index, text: fixed }];
+  });
 }
 
 /** 仮のidを本物のidに置き換え、つながらない矢印・重複・自分への矢印を捨てる */
@@ -108,7 +180,7 @@ function toResponse(raw: z.infer<typeof GeminiAnalysis>, req: AnalyzeRequest): A
     seen.add(key);
     links.push({ id: `link-${from}-${to}-${l.type}`, from, to, type: l.type, status: "proposed" });
   }
-  return { cards, links };
+  return { cards, links, corrections: acceptCorrections(raw.corrections, linesOf(req)) };
 }
 
 /* ------------------------------------------------------------------ */
@@ -147,13 +219,13 @@ export async function transcribeWithGemini(ai: GoogleGenAI, file: File): Promise
   }
 
   try {
-    const response = await ai.models.generateContent({
-      model: MODEL,
+    const response = await generate(ai, {
       contents: [{ role: "user", parts: [audioPart, { text: TRANSCRIBE_PROMPT }] }],
       config: {
         responseMimeType: "application/json",
         responseJsonSchema: jsonSchema(TranscribeResponse),
         temperature: 0,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL }, // 書き起こしに考える必要はない
       },
     });
     const parsed = TranscribeResponse.parse(JSON.parse(response.text ?? "{}"));

@@ -1,5 +1,5 @@
 import { MAX_AUDIO_BYTES, TranscribeResponse } from "@/lib/schema";
-import { getGemini, transcribeWithGemini } from "@/lib/gemini";
+import { geminiErrorMessage, getGemini, transcribeWithGemini } from "@/lib/gemini";
 
 export const maxDuration = 300;
 
@@ -39,6 +39,6 @@ export async function POST(request: Request) {
     return Response.json(TranscribeResponse.parse(result));
   } catch (e) {
     console.error("[transcribe] Geminiの処理に失敗", e);
-    return Response.json({ error: "文字起こしに失敗しました" }, { status: 502 });
+    return Response.json({ error: geminiErrorMessage(e, "文字起こしに失敗しました") }, { status: 502 });
   }
 }

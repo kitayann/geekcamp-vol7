@@ -52,14 +52,23 @@ export type Link = z.infer<typeof Link>;
 /** POST /api/analyze に送るもの */
 export const AnalyzeRequest = z.object({
   chunk: z.string().min(1).max(5000), // 区切った文字起こし
+  lines: z.array(z.string().min(1).max(1000)).max(30).optional(), // chunk を文ごとに分けたもの（聞き間違いの補正に使う）
   recentCards: z.array(Card.pick({ id: true, text: true })).max(20), // 関係を判断するための既存の付箋
 });
 export type AnalyzeRequest = z.infer<typeof AnalyzeRequest>;
+
+/** 聞き間違いの補正（lines の index 番目の文を text に直す） */
+export const Correction = z.object({
+  index: z.number().int().min(0),
+  text: z.string().min(1),
+});
+export type Correction = z.infer<typeof Correction>;
 
 /** POST /api/analyze から返ってくるもの */
 export const AnalyzeResponse = z.object({
   cards: z.array(Card), // 新しい付箋
   links: z.array(Link), // 新しい矢印（既存の付箋とつないでもOK）
+  corrections: z.array(Correction).default([]), // 明らかな聞き間違いを直した文（無ければ空）
 });
 export type AnalyzeResponse = z.infer<typeof AnalyzeResponse>;
 

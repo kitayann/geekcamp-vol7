@@ -32,7 +32,7 @@ export function mockAnalyze(req: AnalyzeRequest): AnalyzeResponse {
     }
     prev = card.id;
   }
-  return { cards, links };
+  return { cards, links, corrections: [] }; // ダミーでは聞き間違いの補正はしない
 }
 
 function guess(text: string): { type: RelationType; newIsFrom: boolean } {

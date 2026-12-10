@@ -26,21 +26,24 @@ export async function transcribeFile(file: File): Promise<TranscribeResponse> {
   return TranscribeResponse.parse(await res.json());
 }
 
-/** 文のならびを、AIに送る区切り（数文ずつ）にまとめる */
-export function groupSentences(sentences: string[], maxChars = 300, maxSentences = 6): string[] {
-  const chunks: string[] = [];
-  let current: string[] = [];
+/** 文の終わりに句点を付ける */
+export const withPeriod = (s: string) => (/[。！？!?]$/.test(s) ? s : `${s}。`);
+
+/** 文のならびを、AIに送る区切り（数文ずつ）にまとめる。返すのは各区切りの「文の番号」 */
+export function groupSentences(sentences: string[], maxChars = 300, maxSentences = 6): number[][] {
+  const groups: number[][] = [];
+  let current: number[] = [];
   let length = 0;
-  for (const raw of sentences) {
-    const s = /[。！？!?]$/.test(raw) ? raw : `${raw}。`;
+  sentences.forEach((raw, i) => {
+    const s = withPeriod(raw);
     if (current.length && (length + s.length > maxChars || current.length >= maxSentences)) {
-      chunks.push(current.join(""));
+      groups.push(current);
       current = [];
       length = 0;
     }
-    current.push(s);
+    current.push(i);
     length += s.length;
-  }
-  if (current.length) chunks.push(current.join(""));
-  return chunks;
+  });
+  if (current.length) groups.push(current);
+  return groups;
 }

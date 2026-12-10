@@ -1,6 +1,6 @@
 import { AnalyzeRequest, AnalyzeResponse } from "@/lib/schema";
 import { mockAnalyze } from "@/lib/mockAnalyze";
-import { analyzeWithGemini, getGemini } from "@/lib/gemini";
+import { analyzeWithGemini, geminiErrorMessage, getGemini } from "@/lib/gemini";
 
 export const maxDuration = 60;
 
@@ -40,6 +40,6 @@ export async function POST(request: Request) {
     return Response.json(AnalyzeResponse.parse(result), { headers: { "x-analyzer": "gemini" } });
   } catch (e) {
     console.error("[analyze] Geminiの処理に失敗", e);
-    return Response.json({ error: "AIの処理に失敗しました" }, { status: 502 });
+    return Response.json({ error: geminiErrorMessage(e, "AIの処理に失敗しました") }, { status: 502 });
   }
 }

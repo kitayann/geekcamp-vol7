@@ -1,20 +1,25 @@
 "use client";
 
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Board } from "@/components/board/Board";
+import { useMicCapture } from "@/hooks/useMicCapture";
 import { useSpeech } from "@/hooks/useSpeech";
-import { analyzeChunk, groupSentences, transcribeFile } from "@/lib/api";
+import { analyzeChunk, groupSentences, transcribeFile, withPeriod } from "@/lib/api";
 import { MAX_AUDIO_BYTES, RELATION_COLORS, RELATION_LABELS, type Card, type Link } from "@/lib/schema";
 
-const CHUNK_MS = 30_000; // 何秒ごとに区切ってAIに送るか（あとで調整）
-
-type TranscriptLine = { from: "mic" | "file" | "typed"; text: string };
+type TranscriptLine = {
+  id: string;
+  from: "mic" | "file" | "typed";
+  text: string;
+  original?: string; // Geminiが聞き間違いを直したときの、元の文
+};
 
 /**
  * 3人の部品（音声・ボード・API）をつなぐページ
  * 流れ：
- *   マイク   → useSpeech が区切る ─┐
- *   録音ファイル → /api/transcribe ─┴→ /api/analyze（順番に1つずつ）→ 付箋と矢印を追加 → Board
+ *   マイク → useMicCapture（マイク選択・音量の持ち上げ）
+ *          → useSpeech（ブラウザの音声認識）が話の切れ目で区切る ─┐
+ *   録音ファイル → /api/transcribe（Gemini）──────────────────┴→ /api/analyze（Geminiで文脈理解）→ Board
  */
 export default function Home() {
   const [cards, setCards] = useState<Card[]>([]);
@@ -22,24 +27,62 @@ export default function Home() {
   const [pending, setPending] = useState(0);
   const [apiError, setApiError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
-  const [fileLines, setFileLines] = useState<TranscriptLine[]>([]);
+  const [lines, setLines] = useState<TranscriptLine[]>([]);
   const [fileStatus, setFileStatus] = useState<string | null>(null);
   const [fileBusy, setFileBusy] = useState(false);
   const [tab, setTab] = useState<"transcript" | "relations">("transcript");
+  const [geminiAvailable, setGeminiAvailable] = useState<boolean | null>(null);
+  const [sensitivity, setSensitivity] = useState(0.5);
+  const [micId, setMicId] = useState(""); // 空なら既定のマイク
   const cardsRef = useRef<Card[]>([]);
   const queueRef = useRef<Promise<void>>(Promise.resolve());
+  const linesRef = useRef<TranscriptLine[]>([]);
+  const lineSeqRef = useRef(0);
 
-  /** 区切った文をAIに送る。前の結果を踏まえて関係を判断できるよう、1つずつ順番に処理する */
-  const handleChunk = useCallback((text: string) => {
+  /** 文字起こし欄に文を足し、それぞれのidを返す */
+  const addLines = useCallback((from: TranscriptLine["from"], texts: string[]) => {
+    const added = texts.map((text) => ({ id: `line-${lineSeqRef.current++}`, from, text }));
+    linesRef.current = [...linesRef.current, ...added];
+    setLines(linesRef.current);
+    return added.map((l) => l.id);
+  }, []);
+
+  // Geminiのキーがあるか（文脈理解と録音ファイルの文字起こしに使う）
+  useEffect(() => {
+    fetch("/api/transcribe/status")
+      .then((r) => r.json())
+      .then(({ available }: { available: boolean }) => setGeminiAvailable(available))
+      .catch(() => setGeminiAvailable(false));
+  }, []);
+
+  /**
+   * 区切った文をAIに送る。前の結果を踏まえて関係を判断できるよう、1つずつ順番に処理する
+   * lineIds を渡すと、その文の明らかな聞き間違いを Gemini が直し、文字起こし欄も書き換える
+   */
+  const handleChunk = useCallback((text: string, lineIds: string[] = []) => {
     setPending((n) => n + 1);
     const job = queueRef.current.then(async () => {
       setApiError(null);
       try {
         const recentCards = cardsRef.current.slice(-15).map((c) => ({ id: c.id, text: c.text }));
-        const res = await analyzeChunk({ chunk: text.slice(0, 5000), recentCards });
+        const ids = lineIds.slice(0, 30);
+        const byId = new Map(linesRef.current.map((l) => [l.id, l]));
+        const lineTexts = ids.map((id) => byId.get(id)?.text ?? "").filter(Boolean);
+        const res = await analyzeChunk({
+          chunk: text.slice(0, 5000),
+          lines: lineTexts.length === ids.length && ids.length ? lineTexts : undefined,
+          recentCards,
+        });
         cardsRef.current = [...cardsRef.current, ...res.cards];
         setCards(cardsRef.current);
         setLinks((prev) => [...prev, ...res.links]);
+        if (res.corrections.length && lineTexts.length === ids.length) {
+          const fixes = new Map(res.corrections.map((c) => [ids[c.index], c.text]));
+          linesRef.current = linesRef.current.map((l) =>
+            fixes.has(l.id) ? { ...l, text: fixes.get(l.id)!, original: l.original ?? l.text } : l,
+          );
+          setLines(linesRef.current);
+        }
       } catch (e) {
         setApiError(e instanceof Error ? e.message : String(e));
       } finally {
@@ -50,7 +93,34 @@ export default function Home() {
     return job;
   }, []);
 
-  const speech = useSpeech({ chunkMs: CHUNK_MS, onChunk: handleChunk });
+  /* ---------- マイク（ブラウザの音声認識） ---------- */
+  // 文字起こし欄に出した文のidを、AIに送るまで順にためておく
+  const micLineIdsRef = useRef<string[]>([]);
+  const speech = useSpeech({
+    onLine: (text) => micLineIdsRef.current.push(...addLines("mic", [text])),
+    onChunk: (text, sentences) => void handleChunk(text, micLineIdsRef.current.splice(0, sentences.length)),
+  });
+
+  /* ---------- マイクの音の処理（マイク選択・音量の持ち上げ・音量メーター） ---------- */
+  const mic = useMicCapture({ sensitivity, deviceId: micId });
+
+  const recording = speech.listening;
+  const startRecording = async () => {
+    setApiError(null);
+    // 処理した音をブラウザの音声認識に渡す（渡せないブラウザでは既定のマイクを直接聞く）
+    const track = await mic.start();
+    speech.start(track);
+  };
+  const stopRecording = () => {
+    speech.stop();
+    mic.stop();
+  };
+  // エラーなどで音声認識が止まったら、マイクも閉じる
+  const wasListening = useRef(false);
+  useEffect(() => {
+    if (wasListening.current && !speech.listening) mic.stop();
+    wasListening.current = speech.listening;
+  }, [speech.listening, mic]);
 
   /** 録音ファイルを文字起こしして、数文ずつAIに送る */
   const handleFile = useCallback(
@@ -68,11 +138,14 @@ export default function Home() {
           setFileStatus(`「${file.name}」から話し声を聞き取れませんでした`);
           return;
         }
-        setFileLines((prev) => [...prev, ...sentences.map((text) => ({ from: "file" as const, text }))]);
-        const chunks = groupSentences(sentences);
-        for (const [i, chunk] of chunks.entries()) {
-          setFileStatus(`「${file.name}」の文脈を分析中… ${i + 1} / ${chunks.length}`);
-          await handleChunk(chunk);
+        const ids = addLines("file", sentences);
+        const groups = groupSentences(sentences);
+        for (const [i, group] of groups.entries()) {
+          setFileStatus(`「${file.name}」の文脈を分析中… ${i + 1} / ${groups.length}`);
+          await handleChunk(
+            group.map((n) => withPeriod(sentences[n])).join(""),
+            group.map((n) => ids[n]),
+          );
         }
         setFileStatus(`「${file.name}」の分析が終わりました（${sentences.length}文）`);
       } catch (e) {
@@ -82,38 +155,43 @@ export default function Home() {
         setFileBusy(false);
       }
     },
-    [handleChunk],
+    [addLines, handleChunk],
   );
 
-  const transcript = useMemo<TranscriptLine[]>(
-    () => [...fileLines, ...speech.lines.map((text) => ({ from: "mic" as const, text }))],
-    [fileLines, speech.lines],
-  );
+  const interim = speech.interim;
+  const error = speech.error ?? mic.error ?? apiError;
 
   return (
     <main className="flex h-screen flex-col">
       <header className="flex flex-wrap items-center gap-3 border-b border-gray-200 px-4 py-3 dark:border-gray-700">
         <h1 className="text-lg font-bold">聞きながら付箋マップ</h1>
-        {speech.listening ? (
-          <button onClick={speech.stop} className="rounded bg-red-600 px-4 py-2 font-bold text-white">
+        {recording ? (
+          <button onClick={stopRecording} className="rounded bg-red-600 px-4 py-2 font-bold text-white">
             ■ 停止
           </button>
         ) : (
           <button
-            onClick={speech.start}
+            onClick={() => void startRecording()}
             disabled={!speech.supported}
             className="rounded bg-blue-600 px-4 py-2 font-bold text-white disabled:opacity-50"
           >
             ● 録音開始
           </button>
         )}
-        <button
-          onClick={speech.flush}
-          disabled={!speech.listening}
-          className="rounded border border-gray-300 px-4 py-2 disabled:opacity-50 dark:border-gray-600"
+        <select
+          value={micId}
+          onChange={(e) => setMicId(e.target.value)}
+          disabled={recording}
+          className="max-w-48 rounded border border-gray-300 px-2 py-2 text-sm dark:border-gray-600 dark:bg-gray-900"
+          aria-label="使うマイク"
         >
-          今すぐ区切る
-        </button>
+          <option value="">既定のマイク</option>
+          {mic.devices.map((d, i) => (
+            <option key={d.deviceId} value={d.deviceId}>
+              {d.label || `マイク ${i + 1}`}
+            </option>
+          ))}
+        </select>
         <label className="cursor-pointer rounded border border-gray-300 px-4 py-2 dark:border-gray-600">
           録音ファイルを読み込む
           <input
@@ -128,8 +206,30 @@ export default function Home() {
             }}
           />
         </label>
+        {recording && (
+          <MicMeter
+            level={mic.level}
+            threshold={mic.threshold}
+            speaking={mic.speaking}
+            sensitivity={sensitivity}
+            onSensitivity={setSensitivity}
+          />
+        )}
+        {recording && (
+          <span className="rounded bg-gray-100 px-2 py-1 text-xs text-gray-700">
+            {
+              {
+                idle: "停止中",
+                starting: "音声認識を起動中…",
+                started: "音声認識は起動済み・マイクの音を待っています",
+                audio: "マイクの音は届いています・話し声を待っています",
+                speech: "話し声を検出しました",
+              }[speech.status]
+            }
+          </span>
+        )}
         <span className="text-sm text-gray-500">
-          {CHUNK_MS / 1000}秒ごとに区切ってAIに送信
+          話の切れ目で自動でAIに送信
           {pending > 0 && ` ・ AIが処理中…（残り${pending}）`}
         </span>
       </header>
@@ -139,12 +239,15 @@ export default function Home() {
           このブラウザはマイクの文字起こしに対応していません。Chromeで開いてください（録音ファイルの読み込みは使えます）。
         </p>
       )}
+      {geminiAvailable === false && (
+        <p className="bg-yellow-50 px-4 py-2 text-sm text-black">
+          .env.local に GEMINI_API_KEY が無いため、文脈の理解は簡易版（つなぎ言葉で判定）で動いています。録音ファイルの読み込みにもキーが必要です。
+        </p>
+      )}
       {fileStatus && (
         <p className={`px-4 py-2 text-sm text-black ${fileBusy ? "bg-blue-50" : "bg-green-50"}`}>{fileStatus}</p>
       )}
-      {(speech.error || apiError) && (
-        <p className="bg-red-100 px-4 py-2 text-sm text-red-800">{speech.error ?? apiError}</p>
-      )}
+      {error && <p className="bg-red-100 px-4 py-2 text-sm text-red-800">{error}</p>}
 
       <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[1fr_340px]">
         <section className="min-h-[400px]">
@@ -155,7 +258,7 @@ export default function Home() {
           <div className="flex gap-1 px-3 pt-3" role="tablist">
             {(
               [
-                ["transcript", `文字起こし（${transcript.length}）`],
+                ["transcript", `文字起こし（${lines.length}）`],
                 ["relations", `関係（${links.length}）`],
               ] as const
             ).map(([key, label]) => (
@@ -175,15 +278,21 @@ export default function Home() {
 
           {tab === "transcript" ? (
             <ol className="flex-1 overflow-auto border-t border-gray-200 px-4 py-2 text-sm dark:border-gray-700">
-              {transcript.map((line, i) => (
-                <li key={i} className="py-1">
+              {lines.map((line) => (
+                <li key={line.id} className="py-1">
                   {line.from !== "mic" && (
                     <span className="mr-1 text-xs text-gray-400">{line.from === "file" ? "[録音]" : "[入力]"}</span>
                   )}
                   {line.text}
+                  {line.original && (
+                    <span className="mt-0.5 block text-xs text-gray-400" title="Geminiが聞き間違いを直しました">
+                      <span className="mr-1 rounded bg-amber-100 px-1 text-amber-800">補正</span>
+                      元：<s>{line.original}</s>
+                    </span>
+                  )}
                 </li>
               ))}
-              {speech.interim && <li className="py-1 text-gray-400">{speech.interim}</li>}
+              {interim && <li className="py-1 text-gray-400">{interim}</li>}
             </ol>
           ) : (
             <RelationList cards={cards} links={links} />
@@ -194,8 +303,7 @@ export default function Home() {
               e.preventDefault();
               const t = draft.trim();
               if (!t) return;
-              setFileLines((prev) => [...prev, { from: "typed", text: t }]);
-              void handleChunk(t);
+              void handleChunk(t, addLines("typed", [t]));
               setDraft("");
             }}
             className="flex gap-2 border-t border-gray-200 p-3 dark:border-gray-700"
@@ -249,5 +357,39 @@ function RelationList({ cards, links }: { cards: Card[]; links: Link[] }) {
         );
       })}
     </ol>
+  );
+}
+
+/** マイクの音量メーターと感度 */
+function MicMeter(props: {
+  level: number;
+  threshold: number;
+  speaking: boolean;
+  sensitivity: number;
+  onSensitivity: (v: number) => void;
+}) {
+  const mark = Math.min(1, Math.sqrt(props.threshold / 0.2)) * 100;
+  return (
+    <div className="flex items-center gap-2 text-xs text-gray-600">
+      <span className={`inline-block h-2 w-2 rounded-full ${props.speaking ? "bg-green-500" : "bg-gray-300"}`} />
+      <div className="relative h-2 w-28 overflow-hidden rounded bg-gray-200" title="マイクの音量（縦線より右で「話している」と判定）">
+        <div className="h-full bg-green-500 transition-[width] duration-75" style={{ width: `${props.level * 100}%` }} />
+        <div className="absolute top-0 h-full w-0.5 bg-gray-700" style={{ left: `${mark}%` }} />
+      </div>
+      {(
+        <label className="flex items-center gap-1" title="上げるほど小さい声も拾う（音を最大16倍まで持ち上げる）">
+          感度
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.05}
+            value={props.sensitivity}
+            onChange={(e) => props.onSensitivity(Number(e.target.value))}
+            className="w-20"
+          />
+        </label>
+      )}
+    </div>
   );
 }
