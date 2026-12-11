@@ -77,7 +77,7 @@ const ANALYZE_INSTRUCTION = `あなたは講義や会議の聞き取りを手伝
 # 付箋
 - chunk の中の、意味のまとまり（主張・理由・例・話題）ごとに1枚。1つの chunk から1〜5枚。
 - text は話の要点を40文字以内で。話し言葉の「えー」「あの」や言い直しは取り除く。
-- source には、その付箋のもとになった文字起こしの部分をそのまま入れる。
+- sourceLineIndexes には、付箋の根拠になった lines の番号（0番から）だけを入れる。
 - 雑談やあいさつだけで中身がない部分は付箋にしない（何もなければ cards は空でよい）。
 - 新しい付箋の id は "n1", "n2", ... と順につける。
 
@@ -99,11 +99,11 @@ lines は音声認識で文字にした文のならび（0番から）。音声�
   例：話題がプログラミングなのに「変数を観戦する」→「変数を宣言する」
 - 直すのは聞き間違えた言葉だけ。言い回しを整えたり、要約したり、内容を足したりしない。
 - 確信が持てないものは直さない。直すものが無ければ corrections は空でよい。
-- 付箋（cards）の text と source は、直したあとの内容をもとに作る。`;
+- 否定・肯定や数値などの意味を変えない。補正は確認用の候補として返し、付箋と矢印は元の発言から判断する。`;
 
 /** Gemini に返してもらう形（idはまだ仮） */
 const GeminiAnalysis = z.object({
-  cards: z.array(z.object({ id: z.string(), text: z.string(), source: z.string() })),
+  cards: z.array(z.object({ id: z.string(), text: z.string(), sourceLineIndexes: z.array(z.number().int()) })),
   links: z.array(z.object({ reading: z.string(), from: z.string(), to: z.string(), type: RelationType })),
   corrections: z.array(z.object({ index: z.number().int(), text: z.string() })),
 });
@@ -158,31 +158,40 @@ function acceptCorrections(raw: { index: number; text: string }[], lines: string
 function toResponse(raw: z.infer<typeof GeminiAnalysis>, req: AnalyzeRequest): AnalyzeResponse {
   const now = Date.now();
   const base = `card-${now}-${Math.random().toString(36).slice(2, 7)}`;
+  const lines = linesOf(req);
   const idMap = new Map<string, string>();
   const cards: Card[] = [];
   raw.cards.forEach((c, i) => {
     const text = c.text.trim();
     if (!text || idMap.has(c.id)) return;
+    const indexes = [...new Set(c.sourceLineIndexes)].sort((a, b) => a - b);
+    if (!indexes.length || indexes.some((index) => index < 0 || index >= lines.length)) return;
     const id = `${base}-${i}`;
     idMap.set(c.id, id);
-    cards.push({ id, text, source: c.source.trim() || req.chunk, createdAt: now + i });
+    const source = indexes.map((index) => lines[index]).join("\n");
+    cards.push({ id, text, source, createdAt: now + i });
   });
 
   const known = new Set(req.recentCards.map((c) => c.id));
   const resolve = (id: string) => idMap.get(id) ?? (known.has(id) ? id : null);
-  const seen = new Set<string>();
   const links: Link[] = [];
   for (const l of raw.links) {
     const from = resolve(l.from);
     const to = resolve(l.to);
     if (!from || !to || from === to) continue;
     if (!idMap.has(l.from) && !idMap.has(l.to)) continue; // 既存どうしの矢印は今回は作らない
-    const key = `${from}>${to}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
     links.push({ id: `link-${from}-${to}-${l.type}`, from, to, type: l.type, status: "proposed" });
   }
-  return { cards, links, corrections: acceptCorrections(raw.corrections, linesOf(req)) };
+  const causalPairs = new Set(links.filter((link) => link.type === "cause").map(({ from, to }) => JSON.stringify([from, to])));
+  const seen = new Set<string>();
+  const validLinks = links.filter(({ from, to, type }) => {
+    if (type === "cause" && causalPairs.has(JSON.stringify([to, from]))) return false;
+    const key = JSON.stringify([from, to]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return { cards, links: validLinks, corrections: acceptCorrections(raw.corrections, lines) };
 }
 
 /* ------------------------------------------------------------------ */

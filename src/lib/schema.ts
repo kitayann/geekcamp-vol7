@@ -44,9 +44,10 @@ export const Link = z.object({
 export type Link = z.infer<typeof Link>;
 
 /** POST /api/analyze に送るもの */
+export const MAX_ANALYZE_LINE_LENGTH = 1000;
 export const AnalyzeRequest = z.object({
   chunk: z.string().min(1).max(5000), // 区切った文字起こし
-  lines: z.array(z.string().min(1).max(1000)).max(30).optional(), // chunk を文ごとに分けたもの（聞き間違いの補正に使う）
+  lines: z.array(z.string().min(1).max(MAX_ANALYZE_LINE_LENGTH)).max(30).optional(), // chunk を文ごとに分けたもの（聞き間違いの補正に使う）
   recentCards: z.array(Card.pick({ id: true, text: true })).max(20), // 関係を判断するための既存の付箋
 });
 export type AnalyzeRequest = z.infer<typeof AnalyzeRequest>;

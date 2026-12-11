@@ -31,6 +31,13 @@ const VOICE_THRESHOLD = 0.01;
 /** 感度（0〜1）を、音を持ち上げる倍率（1〜16倍）に直す */
 const gainOf = (sensitivity: number) => Math.pow(16, sensitivity);
 
+type Capture = {
+  stream?: MediaStream;
+  context?: AudioContext;
+  output?: MediaStreamTrack;
+  meter?: AudioWorkletNode;
+};
+
 export function useMicCapture({ sensitivity, deviceId }: Options) {
   const [active, setActive] = useState(false);
   const [level, setLevel] = useState(0);
@@ -38,9 +45,8 @@ export function useMicCapture({ sensitivity, deviceId }: Options) {
   const [error, setError] = useState<string | null>(null);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
 
-  const ctxRef = useRef<AudioContext | null>(null);
+  const captureRef = useRef<Capture | null>(null);
   const gainRef = useRef<GainNode | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
   const opts = useRef({ sensitivity });
   useEffect(() => {
     opts.current = { sensitivity };
@@ -49,7 +55,7 @@ export function useMicCapture({ sensitivity, deviceId }: Options) {
 
   /** 使えるマイクの一覧（名前はマイクの許可が出たあとでないと取れない） */
   const refreshDevices = useCallback(async () => {
-    const all = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+    const all = await navigator.mediaDevices?.enumerateDevices().catch(() => []) ?? [];
     setDevices(all.filter((d) => d.kind === "audioinput" && d.deviceId !== "default" && d.deviceId !== "communications"));
   }, []);
   useEffect(() => {
@@ -62,11 +68,16 @@ export function useMicCapture({ sensitivity, deviceId }: Options) {
   }, [refreshDevices]);
 
   const stop = useCallback(() => {
-    void ctxRef.current?.close();
-    streamRef.current?.getTracks().forEach((t) => t.stop());
-    ctxRef.current = null;
+    const capture = captureRef.current;
+    captureRef.current = null;
+    if (capture?.meter) {
+      capture.meter.port.onmessage = null;
+      capture.meter.port.close();
+    }
+    capture?.output?.stop();
+    capture?.stream?.getTracks().forEach((t) => t.stop());
+    void capture?.context?.close().catch(() => {});
     gainRef.current = null;
-    streamRef.current = null;
     setActive(false);
     setLevel(0);
     setSpeaking(false);
@@ -74,11 +85,12 @@ export function useMicCapture({ sensitivity, deviceId }: Options) {
 
   /** マイクを開き、処理した音のトラックを返す（失敗したら null） */
   const start = useCallback(async (): Promise<MediaStreamTrack | null> => {
-    if (ctxRef.current) return null;
+    if (captureRef.current) return null;
+    const capture: Capture = {};
+    captureRef.current = capture;
     setError(null);
-    let stream: MediaStream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
+      const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           deviceId: deviceId ? { exact: deviceId } : undefined,
           // エコー除去・ノイズ除去はオフにする。
@@ -89,55 +101,69 @@ export function useMicCapture({ sensitivity, deviceId }: Options) {
           autoGainControl: true,
         },
       });
+      if (captureRef.current !== capture) {
+        stream.getTracks().forEach((track) => track.stop());
+        return null;
+      }
+      capture.stream = stream;
+      const ctx = new AudioContext();
+      capture.context = ctx;
+      const url = URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" }));
+      try {
+        await ctx.audioWorklet.addModule(url);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+      if (captureRef.current !== capture) return null;
+
+      const source = ctx.createMediaStreamSource(stream);
+      const gain = ctx.createGain();
+      gain.gain.value = gainOf(opts.current.sensitivity);
+      // 持ち上げすぎて音が割れないように、大きい音は抑える
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -6;
+      limiter.ratio.value = 20;
+      limiter.attack.value = 0.003;
+      limiter.release.value = 0.1;
+      const dest = ctx.createMediaStreamDestination();
+      const track = dest.stream.getAudioTracks()[0];
+      if (!track) throw new Error("音声トラックを作成できませんでした");
+      capture.output = track;
+      const node = new AudioWorkletNode(ctx, "pcm-capture");
+      capture.meter = node;
+      source.connect(gain).connect(limiter);
+      limiter.connect(dest);
+      limiter.connect(node);
+      gainRef.current = gain;
+
+      let lastUi = 0;
+      let smooth = 0;
+      node.port.onmessage = (e: MessageEvent<Float32Array>) => {
+        const frame = e.data;
+        let sum = 0;
+        for (let i = 0; i < frame.length; i++) sum += frame[i] * frame[i];
+        const rms = Math.sqrt(sum / frame.length);
+        smooth = Math.max(rms, smooth * 0.95);
+        const now = performance.now();
+        if (now - lastUi > 80) {
+          lastUi = now;
+          setLevel(Math.min(1, Math.sqrt(smooth / 0.2)));
+          setSpeaking(rms >= VOICE_THRESHOLD);
+        }
+      };
+      setActive(true);
+      void refreshDevices();
+      return track;
     } catch {
-      setError("マイクが使えません。ブラウザとMacのマイクの許可を確認してください");
+      if (captureRef.current === capture) {
+        stop();
+        setError(capture.stream
+          ? "マイクの音声処理を開始できませんでした"
+          : "マイクが使えません。ブラウザと端末のマイクの許可を確認してください");
+      }
       return null;
     }
-    void refreshDevices();
-    const ctx = new AudioContext();
-    const url = URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" }));
-    await ctx.audioWorklet.addModule(url);
-    URL.revokeObjectURL(url);
-    const source = ctx.createMediaStreamSource(stream);
-    const gain = ctx.createGain();
-    gain.gain.value = gainOf(opts.current.sensitivity);
-    // 持ち上げすぎて音が割れないように、大きい音は抑える
-    const limiter = ctx.createDynamicsCompressor();
-    limiter.threshold.value = -6;
-    limiter.ratio.value = 20;
-    limiter.attack.value = 0.003;
-    limiter.release.value = 0.1;
-    const dest = ctx.createMediaStreamDestination();
-    const node = new AudioWorkletNode(ctx, "pcm-capture");
-    source.connect(gain).connect(limiter);
-    limiter.connect(dest);
-    limiter.connect(node);
-    gainRef.current = gain;
-
-    let lastUi = 0;
-    let smooth = 0;
-
-    node.port.onmessage = (e: MessageEvent<Float32Array>) => {
-      const frame = e.data;
-      let sum = 0;
-      for (let i = 0; i < frame.length; i++) sum += frame[i] * frame[i];
-      const rms = Math.sqrt(sum / frame.length);
-      smooth = Math.max(rms, smooth * 0.95);
-      const voiced = rms >= VOICE_THRESHOLD;
-
-      const now = performance.now();
-      if (now - lastUi > 80) {
-        lastUi = now;
-        setLevel(Math.min(1, Math.sqrt(smooth / 0.2))); // 小さい音も見えるように平方根で
-        setSpeaking(voiced);
-      }
-    };
-
-    ctxRef.current = ctx;
-    streamRef.current = stream;
-    setActive(true);
-    return dest.stream.getAudioTracks()[0] ?? null;
-  }, [deviceId, refreshDevices]);
+  }, [deviceId, refreshDevices, stop]);
 
   useEffect(() => stop, [stop]);
 

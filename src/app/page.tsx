@@ -4,14 +4,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Board } from "@/components/board/Board";
 import { useMicCapture } from "@/hooks/useMicCapture";
 import { useSpeech } from "@/hooks/useSpeech";
-import { analyzeChunk, groupSentences, transcribeFile, withPeriod } from "@/lib/api";
+import { analyzeChunk, groupSentences, splitAnalyzeLine, transcribeFile, withPeriod } from "@/lib/api";
 import { MAX_AUDIO_BYTES, RELATION_COLORS, RELATION_LABELS, type Card, type Link } from "@/lib/schema";
 
 type TranscriptLine = {
   id: string;
   from: "mic" | "file" | "typed";
   text: string;
-  original?: string; // Geminiが聞き間違いを直したときの、元の文
+  original?: string;
+  suggestion?: string;
 };
 
 type FailedChunk = {
@@ -43,10 +44,19 @@ export default function Home() {
   const [geminiAvailable, setGeminiAvailable] = useState<boolean | null>(null);
   const [sensitivity, setSensitivity] = useState(0.5);
   const [micId, setMicId] = useState(""); // 空なら既定のマイク
+  const [micStarting, setMicStarting] = useState(false);
+  const micStartingRef = useRef(false);
   const cardsRef = useRef<Card[]>([]);
   const queueRef = useRef<Promise<unknown>>(Promise.resolve());
   const linesRef = useRef<TranscriptLine[]>([]);
   const lineSeqRef = useRef(0);
+  const analysisScopeRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const scope = new AbortController();
+    analysisScopeRef.current = scope;
+    return () => scope.abort();
+  }, []);
 
   /** 文字起こし欄に文を足し、それぞれのidを返す */
   const addLines = useCallback((from: TranscriptLine["from"], texts: string[]) => {
@@ -66,13 +76,16 @@ export default function Home() {
 
   /**
    * 区切った文をAIに送る。前の結果を踏まえて関係を判断できるよう、1つずつ順番に処理する
-   * lineIds を渡すと、その文の明らかな聞き間違いを Gemini が直し、文字起こし欄も書き換える
+   * lineIds は Gemini の補正候補を元の文字起こし行に対応させる
    */
   const handleChunk = useCallback((text: string, lineIds: string[], retry = false) => {
+    const signal = analysisScopeRef.current?.signal;
+    if (!signal || signal.aborted) return Promise.resolve(false);
     const id = lineIds[0];
     if (retry) setFailedChunks((prev) => ({ ...prev, [id]: { text, lineIds, retrying: true } }));
     setPending((n) => n + 1);
     const job = queueRef.current.then(async () => {
+      if (signal.aborted) return false;
       setApiError(null);
       try {
         const recentCards = cardsRef.current.slice(-15).map((c) => ({ id: c.id, text: c.text }));
@@ -80,17 +93,18 @@ export default function Home() {
         const byId = new Map(linesRef.current.map((l) => [l.id, l]));
         const lineTexts = ids.map((id) => byId.get(id)?.text ?? "").filter(Boolean);
         const res = await analyzeChunk({
-          chunk: text.slice(0, 5000),
+          chunk: text,
           lines: lineTexts.length === ids.length && ids.length ? lineTexts : undefined,
           recentCards,
-        });
+        }, signal);
+        if (signal.aborted) return false;
         cardsRef.current = [...cardsRef.current, ...res.cards];
         setCards(cardsRef.current);
         setLinks((prev) => [...prev, ...res.links]);
         if (res.corrections.length && lineTexts.length === ids.length) {
           const fixes = new Map(res.corrections.map((c) => [ids[c.index], c.text]));
           linesRef.current = linesRef.current.map((l) =>
-            fixes.has(l.id) ? { ...l, text: fixes.get(l.id)!, original: l.original ?? l.text } : l,
+            fixes.has(l.id) ? { ...l, suggestion: fixes.get(l.id) } : l,
           );
           setLines(linesRef.current);
         }
@@ -103,16 +117,26 @@ export default function Home() {
         }
         return true;
       } catch (e) {
+        if (signal.aborted) return false;
         setApiError(e instanceof Error ? e.message : String(e));
         if (id) setFailedChunks((prev) => ({ ...prev, [id]: { text, lineIds } }));
         return false;
       } finally {
-        setPending((n) => n - 1);
+        if (!signal.aborted) setPending((n) => n - 1);
       }
     });
     queueRef.current = job;
     return job;
   }, []);
+
+  const reviewSuggestion = (id: string, apply: boolean) => {
+    linesRef.current = linesRef.current.map((line) => {
+      if (line.id !== id || !line.suggestion) return line;
+      if (!apply) return { ...line, suggestion: undefined };
+      return { ...line, text: line.suggestion, original: line.original ?? line.text, suggestion: undefined };
+    });
+    setLines(linesRef.current);
+  };
 
   /* ---------- マイク（ブラウザの音声認識） ---------- */
   // 文字起こし欄に出した文のidを、AIに送るまで順にためておく
@@ -124,24 +148,28 @@ export default function Home() {
 
   /* ---------- マイクの音の処理（マイク選択・音量の持ち上げ・音量メーター） ---------- */
   const mic = useMicCapture({ sensitivity, deviceId: micId });
+  const { stop: stopMic } = mic;
 
   const recording = speech.listening;
   const startRecording = async () => {
+    if (micStartingRef.current || recording) return;
+    micStartingRef.current = true;
+    setMicStarting(true);
     setApiError(null);
-    // 処理した音をブラウザの音声認識に渡す（渡せないブラウザでは既定のマイクを直接聞く）
-    const track = await mic.start();
-    speech.start(track);
-  };
-  const stopRecording = () => {
-    speech.stop();
-    mic.stop();
+    try {
+      const track = await mic.start();
+      if (track && track.readyState === "live" && !speech.start(track)) stopMic();
+    } finally {
+      micStartingRef.current = false;
+      setMicStarting(false);
+    }
   };
   // エラーなどで音声認識が止まったら、マイクも閉じる
   const wasListening = useRef(false);
   useEffect(() => {
-    if (wasListening.current && !speech.listening) mic.stop();
+    if (wasListening.current && !speech.listening) stopMic();
     wasListening.current = speech.listening;
-  }, [speech.listening, mic]);
+  }, [speech.listening, stopMic]);
 
   /** 録音ファイルを文字起こしして、数文ずつAIに送る */
   const handleFile = useCallback(
@@ -159,13 +187,14 @@ export default function Home() {
           setFileStatus(`「${file.name}」から話し声を聞き取れませんでした`);
           return;
         }
-        const ids = addLines("file", sentences);
-        const groups = groupSentences(sentences);
+        const segments = sentences.flatMap(splitAnalyzeLine).map((s) => s.trim()).filter(Boolean);
+        const ids = addLines("file", segments);
+        const groups = groupSentences(segments);
         const failedIds: string[] = [];
         for (const [i, group] of groups.entries()) {
           setFileStatus(`「${file.name}」の文脈を分析中… ${i + 1} / ${groups.length}`);
           const lineIds = group.map((n) => ids[n]);
-          const succeeded = await handleChunk(group.map((n) => withPeriod(sentences[n])).join(""), lineIds);
+          const succeeded = await handleChunk(group.map((n) => withPeriod(segments[n])).join(""), lineIds);
           if (!succeeded) failedIds.push(lineIds[0]);
         }
         setFileStatus({ name: file.name, sentenceCount: sentences.length, failedIds });
@@ -195,22 +224,22 @@ export default function Home() {
       <header className="flex flex-wrap items-center gap-3 border-b border-gray-200 px-4 py-3 dark:border-gray-700">
         <h1 className="text-lg font-bold">聞きながら付箋マップ</h1>
         {recording ? (
-          <button onClick={stopRecording} className="rounded bg-red-600 px-4 py-2 font-bold text-white">
+          <button onClick={speech.stop} className="rounded bg-red-600 px-4 py-2 font-bold text-white">
             ■ 停止
           </button>
         ) : (
           <button
             onClick={() => void startRecording()}
-            disabled={!speech.supported}
+            disabled={!speech.supported || micStarting}
             className="rounded bg-blue-600 px-4 py-2 font-bold text-white disabled:opacity-50"
           >
-            ● 録音開始
+            {micStarting ? "マイクを準備中…" : "● 録音開始"}
           </button>
         )}
         <select
           value={micId}
           onChange={(e) => setMicId(e.target.value)}
-          disabled={recording}
+          disabled={recording || micStarting}
           className="max-w-48 rounded border border-gray-300 px-2 py-2 text-sm dark:border-gray-600 dark:bg-gray-900"
           aria-label="使うマイク"
         >
@@ -253,6 +282,7 @@ export default function Home() {
                 started: "音声認識は起動済み・マイクの音を待っています",
                 audio: "マイクの音は届いています・話し声を待っています",
                 speech: "話し声を検出しました",
+                retrying: "通信エラーのため音声認識の再接続を待っています",
               }[speech.status]
             }
           </span>
@@ -320,10 +350,23 @@ export default function Home() {
                     )}
                     {line.text}
                     {line.original && (
-                      <span className="mt-0.5 block text-xs text-gray-400" title="Geminiが聞き間違いを直しました">
+                      <span className="mt-0.5 block text-xs text-gray-500">
                         <span className="mr-1 rounded bg-amber-100 px-1 text-amber-800">補正</span>
                         元：<s>{line.original}</s>
                       </span>
+                    )}
+                    {line.suggestion && (
+                      <div className="mt-1 grid gap-1 rounded border border-amber-500 p-2 text-xs">
+                        <p>補正候補：{line.suggestion}</p>
+                        <div className="flex gap-2">
+                          <button type="button" className="rounded border px-2 py-1" onClick={() => reviewSuggestion(line.id, true)}>
+                            適用
+                          </button>
+                          <button type="button" className="rounded border px-2 py-1" onClick={() => reviewSuggestion(line.id, false)}>
+                            却下
+                          </button>
+                        </div>
+                      </div>
                     )}
                     {failed && (
                       <button
@@ -349,7 +392,9 @@ export default function Home() {
               e.preventDefault();
               const t = draft.trim();
               if (!t) return;
-              void handleChunk(t, addLines("typed", [t]));
+              const segments = splitAnalyzeLine(t).map((s) => s.trim()).filter(Boolean);
+              const ids = addLines("typed", segments);
+              segments.forEach((text, index) => void handleChunk(text, [ids[index]]));
               setDraft("");
             }}
             className="flex gap-2 border-t border-gray-200 p-3 dark:border-gray-700"

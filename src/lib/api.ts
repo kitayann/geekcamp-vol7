@@ -1,4 +1,4 @@
-import { AnalyzeResponse, TranscribeResponse, type AnalyzeRequest } from "./schema";
+import { AnalyzeResponse, MAX_ANALYZE_LINE_LENGTH, TranscribeResponse, type AnalyzeRequest } from "./schema";
 
 /** エラーの返り値から、画面に出すメッセージを取り出す */
 async function errorMessage(res: Response, fallback: string) {
@@ -7,11 +7,12 @@ async function errorMessage(res: Response, fallback: string) {
 }
 
 /** 画面側から /api/analyze を呼ぶ */
-export async function analyzeChunk(req: AnalyzeRequest): Promise<AnalyzeResponse> {
+export async function analyzeChunk(req: AnalyzeRequest, signal?: AbortSignal): Promise<AnalyzeResponse> {
   const res = await fetch("/api/analyze", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(req),
+    signal,
   });
   if (!res.ok) throw new Error(await errorMessage(res, "AIの処理に失敗しました"));
   return AnalyzeResponse.parse(await res.json());
@@ -28,6 +29,21 @@ export async function transcribeFile(file: File): Promise<TranscribeResponse> {
 
 /** 文の終わりに句点を付ける */
 export const withPeriod = (s: string) => (/[。！？!?]$/.test(s) ? s : `${s}。`);
+
+/** 文字列を欠落させず、API が受け取れる長さに分ける */
+export function splitAnalyzeLine(text: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  while (text.length - start > MAX_ANALYZE_LINE_LENGTH) {
+    let end = start + MAX_ANALYZE_LINE_LENGTH;
+    const codePoint = text.charCodeAt(end - 1);
+    if (codePoint >= 0xd800 && codePoint <= 0xdbff) end--;
+    parts.push(text.slice(start, end));
+    start = end;
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
 
 /** 文のならびを、AIに送る区切り（数文ずつ）にまとめる。返すのは各区切りの「文の番号」 */
 export function groupSentences(sentences: string[], maxChars = 300, maxSentences = 6): number[][] {

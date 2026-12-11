@@ -1,4 +1,4 @@
-import type { AnalyzeRequest, AnalyzeResponse, Card, Link, RelationType } from "./schema";
+import type { AnalyzeRequest, AnalyzeResponse, Card, Link } from "./schema";
 
 /**
  * AIの代わりのダミー処理（GEMINI_API_KEY が無いときに使う）
@@ -8,7 +8,7 @@ import type { AnalyzeRequest, AnalyzeResponse, Card, Link, RelationType } from "
 export function mockAnalyze(req: AnalyzeRequest): AnalyzeResponse {
   const now = Date.now();
   const base = `card-${now}-${Math.random().toString(36).slice(2, 7)}`;
-  const sentences = req.chunk.match(/[^。！？!?]+[。！？!?]?/g)?.map((s) => s.trim()).filter(Boolean) ?? [];
+  const sentences = req.lines ?? req.chunk.match(/[^。！？!?]+[。！？!?]?/g)?.map((s) => s.trim()).filter(Boolean) ?? [];
 
   const cards: Card[] = sentences.slice(0, 8).map((s, i) => ({
     id: `${base}-${i}`,
@@ -20,8 +20,9 @@ export function mockAnalyze(req: AnalyzeRequest): AnalyzeResponse {
   const links: Link[] = [];
   let prev = req.recentCards.at(-1)?.id;
   for (const card of cards) {
-    if (prev) {
-      const { type, newIsFrom } = guess(card.source);
+    const relation = guess(card.source);
+    if (prev && relation) {
+      const { type, newIsFrom } = relation;
       links.push({
         id: `link-${card.id}`,
         from: newIsFrom ? card.id : prev,
@@ -35,10 +36,11 @@ export function mockAnalyze(req: AnalyzeRequest): AnalyzeResponse {
   return { cards, links, corrections: [] }; // ダミーでは聞き間違いの補正はしない
 }
 
-function guess(text: string): { type: RelationType; newIsFrom: boolean } {
-  if (/なぜなら|というのも|からです|ためです/.test(text)) return { type: "cause", newIsFrom: true }; // 新しい文が原因
-  if (/その結果|だから|そのため|したがって|なので/.test(text)) return { type: "cause", newIsFrom: false }; // 新しい文が結果
-  if (/例えば|たとえば|具体的には|実際に/.test(text)) return { type: "example", newIsFrom: true };
-  if (/しかし|一方で|でも|逆に|ただし/.test(text)) return { type: "contrast", newIsFrom: true };
-  return { type: "supplement", newIsFrom: true };
+function guess(text: string): { type: Link["type"]; newIsFrom: boolean } | null {
+  if (/^(なぜなら|というのも)/.test(text)) return { type: "cause", newIsFrom: true };
+  if (/^(その結果|だから(?!といって)|そのため|したがって|なので)/.test(text)) return { type: "cause", newIsFrom: false };
+  if (/^(例えば|たとえば|具体的には)/.test(text)) return { type: "example", newIsFrom: true };
+  if (/^(しかし|一方で|でも[、,\s]|逆に[、,\s]|ただし)/.test(text)) return { type: "contrast", newIsFrom: true };
+  if (/^(補足すると|付け加えると|なお[、,\s])/.test(text)) return { type: "supplement", newIsFrom: true };
+  return null;
 }
