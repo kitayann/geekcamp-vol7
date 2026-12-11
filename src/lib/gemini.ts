@@ -200,27 +200,29 @@ const INLINE_LIMIT = 15 * 1024 * 1024;
 
 export async function transcribeWithGemini(ai: GoogleGenAI, file: File): Promise<TranscribeResponse> {
   const mimeType = file.type || "audio/mpeg";
-  let audioPart;
   let uploadedName: string | undefined;
 
-  if (file.size <= INLINE_LIMIT) {
-    const base64 = Buffer.from(await file.arrayBuffer()).toString("base64");
-    audioPart = createPartFromBase64(base64, mimeType);
-  } else {
-    let uploaded = await ai.files.upload({ file, config: { mimeType } });
-    uploadedName = uploaded.name;
-    // 大きいファイルは処理が終わるまで待つ
-    for (let i = 0; uploaded.state === FileState.PROCESSING && i < 60; i++) {
-      await new Promise((r) => setTimeout(r, 2000));
-      uploaded = await ai.files.get({ name: uploaded.name! });
-    }
-    if (uploaded.state !== FileState.ACTIVE || !uploaded.uri) {
-      throw new Error("音声ファイルの準備に失敗しました");
-    }
-    audioPart = createPartFromUri(uploaded.uri, uploaded.mimeType ?? mimeType);
-  }
-
   try {
+    let audioPart;
+    if (file.size <= INLINE_LIMIT) {
+      const base64 = Buffer.from(await file.arrayBuffer()).toString("base64");
+      audioPart = createPartFromBase64(base64, mimeType);
+    } else {
+      let uploaded = await ai.files.upload({ file, config: { mimeType } });
+      uploadedName = uploaded.name;
+      if (!uploadedName) throw new Error("音声ファイルの準備に失敗しました");
+
+      // 大きいファイルは処理が終わるまで待つ
+      for (let i = 0; uploaded.state === FileState.PROCESSING && i < 60; i++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        uploaded = await ai.files.get({ name: uploadedName });
+      }
+      if (uploaded.state !== FileState.ACTIVE || !uploaded.uri) {
+        throw new Error("音声ファイルの準備に失敗しました");
+      }
+      audioPart = createPartFromUri(uploaded.uri, uploaded.mimeType ?? mimeType);
+    }
+
     const response = await generate(ai, {
       contents: [{ role: "user", parts: [audioPart, { text: TRANSCRIBE_PROMPT }] }],
       config: {

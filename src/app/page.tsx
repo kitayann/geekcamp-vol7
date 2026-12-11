@@ -14,6 +14,14 @@ type TranscriptLine = {
   original?: string; // Geminiが聞き間違いを直したときの、元の文
 };
 
+type FailedChunk = {
+  text: string;
+  lineIds: string[];
+  retrying?: boolean;
+};
+
+type FileAnalysis = { name: string; sentenceCount: number; failedIds: string[] };
+
 /**
  * 3人の部品（音声・ボード・API）をつなぐページ
  * 流れ：
@@ -28,14 +36,15 @@ export default function Home() {
   const [apiError, setApiError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [lines, setLines] = useState<TranscriptLine[]>([]);
-  const [fileStatus, setFileStatus] = useState<string | null>(null);
+  const [fileStatus, setFileStatus] = useState<string | FileAnalysis | null>(null);
   const [fileBusy, setFileBusy] = useState(false);
+  const [failedChunks, setFailedChunks] = useState<Record<string, FailedChunk>>({});
   const [tab, setTab] = useState<"transcript" | "relations">("transcript");
   const [geminiAvailable, setGeminiAvailable] = useState<boolean | null>(null);
   const [sensitivity, setSensitivity] = useState(0.5);
   const [micId, setMicId] = useState(""); // 空なら既定のマイク
   const cardsRef = useRef<Card[]>([]);
-  const queueRef = useRef<Promise<void>>(Promise.resolve());
+  const queueRef = useRef<Promise<unknown>>(Promise.resolve());
   const linesRef = useRef<TranscriptLine[]>([]);
   const lineSeqRef = useRef(0);
 
@@ -59,7 +68,9 @@ export default function Home() {
    * 区切った文をAIに送る。前の結果を踏まえて関係を判断できるよう、1つずつ順番に処理する
    * lineIds を渡すと、その文の明らかな聞き間違いを Gemini が直し、文字起こし欄も書き換える
    */
-  const handleChunk = useCallback((text: string, lineIds: string[] = []) => {
+  const handleChunk = useCallback((text: string, lineIds: string[], retry = false) => {
+    const id = lineIds[0];
+    if (retry) setFailedChunks((prev) => ({ ...prev, [id]: { text, lineIds, retrying: true } }));
     setPending((n) => n + 1);
     const job = queueRef.current.then(async () => {
       setApiError(null);
@@ -83,8 +94,18 @@ export default function Home() {
           );
           setLines(linesRef.current);
         }
+        if (retry) {
+          setFailedChunks((prev) => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+        }
+        return true;
       } catch (e) {
         setApiError(e instanceof Error ? e.message : String(e));
+        if (id) setFailedChunks((prev) => ({ ...prev, [id]: { text, lineIds } }));
+        return false;
       } finally {
         setPending((n) => n - 1);
       }
@@ -140,14 +161,14 @@ export default function Home() {
         }
         const ids = addLines("file", sentences);
         const groups = groupSentences(sentences);
+        const failedIds: string[] = [];
         for (const [i, group] of groups.entries()) {
           setFileStatus(`「${file.name}」の文脈を分析中… ${i + 1} / ${groups.length}`);
-          await handleChunk(
-            group.map((n) => withPeriod(sentences[n])).join(""),
-            group.map((n) => ids[n]),
-          );
+          const lineIds = group.map((n) => ids[n]);
+          const succeeded = await handleChunk(group.map((n) => withPeriod(sentences[n])).join(""), lineIds);
+          if (!succeeded) failedIds.push(lineIds[0]);
         }
-        setFileStatus(`「${file.name}」の分析が終わりました（${sentences.length}文）`);
+        setFileStatus({ name: file.name, sentenceCount: sentences.length, failedIds });
       } catch (e) {
         setFileStatus(null);
         setApiError(e instanceof Error ? e.message : String(e));
@@ -160,6 +181,14 @@ export default function Home() {
 
   const interim = speech.interim;
   const error = speech.error ?? mic.error ?? apiError;
+  const failedFileChunks = typeof fileStatus === "object" && fileStatus
+    ? fileStatus.failedIds.filter((id) => failedChunks[id]).length
+    : 0;
+  const fileMessage = typeof fileStatus === "string" || !fileStatus
+    ? fileStatus
+    : failedFileChunks > 0
+      ? `「${fileStatus.name}」で分析に失敗した区間が${failedFileChunks}件あります。文字起こし欄から再分析できます。`
+      : `「${fileStatus.name}」の分析が終わりました（${fileStatus.sentenceCount}文）`;
 
   return (
     <main className="flex h-screen flex-col">
@@ -244,9 +273,13 @@ export default function Home() {
           .env.local に GEMINI_API_KEY が無いため、文脈の理解は簡易版（つなぎ言葉で判定）で動いています。録音ファイルの読み込みにもキーが必要です。
         </p>
       )}
-      {fileStatus && (
-        <p className={`px-4 py-2 text-sm text-black ${fileBusy ? "bg-blue-50" : "bg-green-50"}`}>{fileStatus}</p>
-      )}
+      <div role="status">
+        {fileMessage && (
+          <p className={`px-4 py-2 text-sm text-black ${fileBusy ? "bg-blue-50" : failedFileChunks ? "bg-amber-100" : "bg-green-50"}`}>
+            {fileMessage}
+          </p>
+        )}
+      </div>
       {error && <p className="bg-red-100 px-4 py-2 text-sm text-red-800">{error}</p>}
 
       <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[1fr_340px]">
@@ -278,20 +311,33 @@ export default function Home() {
 
           {tab === "transcript" ? (
             <ol className="flex-1 overflow-auto border-t border-gray-200 px-4 py-2 text-sm dark:border-gray-700">
-              {lines.map((line) => (
-                <li key={line.id} className="py-1">
-                  {line.from !== "mic" && (
-                    <span className="mr-1 text-xs text-gray-400">{line.from === "file" ? "[録音]" : "[入力]"}</span>
-                  )}
-                  {line.text}
-                  {line.original && (
-                    <span className="mt-0.5 block text-xs text-gray-400" title="Geminiが聞き間違いを直しました">
-                      <span className="mr-1 rounded bg-amber-100 px-1 text-amber-800">補正</span>
-                      元：<s>{line.original}</s>
-                    </span>
-                  )}
-                </li>
-              ))}
+              {lines.map((line) => {
+                const failed = failedChunks[line.id];
+                return (
+                  <li key={line.id} className="py-1">
+                    {line.from !== "mic" && (
+                      <span className="mr-1 text-xs text-gray-400">{line.from === "file" ? "[録音]" : "[入力]"}</span>
+                    )}
+                    {line.text}
+                    {line.original && (
+                      <span className="mt-0.5 block text-xs text-gray-400" title="Geminiが聞き間違いを直しました">
+                        <span className="mr-1 rounded bg-amber-100 px-1 text-amber-800">補正</span>
+                        元：<s>{line.original}</s>
+                      </span>
+                    )}
+                    {failed && (
+                      <button
+                        type="button"
+                        disabled={failed.retrying}
+                        onClick={() => void handleChunk(failed.text, failed.lineIds, true)}
+                        className="mt-1 block rounded border border-amber-600 px-2 py-1 text-xs disabled:opacity-50"
+                      >
+                        {failed.retrying ? "再分析中…" : "分析に失敗した区間を再分析"}
+                      </button>
+                    )}
+                  </li>
+                );
+              })}
               {interim && <li className="py-1 text-gray-400">{interim}</li>}
             </ol>
           ) : (
