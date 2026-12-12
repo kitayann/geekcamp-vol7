@@ -1,0 +1,249 @@
+import {
+  ApiError,
+  createPartFromBase64,
+  createPartFromUri,
+  FileState,
+  GoogleGenAI,
+  ThinkingLevel,
+  type GenerateContentParameters,
+} from "@google/genai";
+import { z } from "zod";
+import {
+  RelationType,
+  TranscribeResponse,
+  type AnalyzeRequest,
+  type AnalyzeResponse,
+  type Card,
+  type Link,
+} from "./schema";
+
+/**
+ * Gemini を使う処理（サーバー側専用。APIキーは画面側に渡さない）
+ * 担当：バックエンド・AI
+ *
+ * - GEMINI_API_KEY が無いときは null を返し、呼び出し側でダミー処理に切り替える
+ * - モデルは GEMINI_MODEL で変えられる
+ * - 混み合っている（503）・回数制限（429）のときは少し待って再試行し、それでも駄目なら予備のモデルに切り替える
+ */
+// 聞きながら使うので速さ優先（試したところ、文脈理解・補正の結果は上位モデルと同等で、応答は約1秒）
+const MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+const FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || "gemini-3.8-flash";
+
+/** 一時的なエラーかどうか（待てば通る可能性がある） */
+const isTemporary = (e: unknown) => e instanceof ApiError && [429, 500, 503, 504].includes(e.status);
+
+/** Geminiを呼ぶ。一時的なエラーなら予備のモデル、最後にもう一度元のモデルで試す */
+async function generate(ai: GoogleGenAI, params: Omit<GenerateContentParameters, "model">) {
+  const attempts = [MODEL, FALLBACK_MODEL, MODEL];
+  let lastError: unknown;
+  for (const [i, model] of attempts.entries()) {
+    try {
+      // 予備のモデルは考える量の設定に対応していないことがあるので外す
+      const config = model === MODEL ? params.config : { ...params.config, thinkingConfig: undefined };
+      return await ai.models.generateContent({ ...params, config, model });
+    } catch (e) {
+      lastError = e;
+      if (!isTemporary(e)) throw e;
+      console.warn(`[gemini] ${model} が一時的に使えません（${(e as ApiError).status}）。再試行します (${i + 1}/${attempts.length})`);
+      if (i < attempts.length - 1) await new Promise((r) => setTimeout(r, 800 * (i + 1)));
+    }
+  }
+  throw lastError;
+}
+
+/** 画面に出すエラーの文言 */
+export function geminiErrorMessage(e: unknown, fallback: string) {
+  if (e instanceof ApiError && e.status === 429) return "Geminiの利用回数の上限に達しました。少し待ってから試してください";
+  if (isTemporary(e)) return "Geminiが混み合っています。少し待ってから試してください";
+  if (e instanceof ApiError && (e.status === 400 || e.status === 403)) return "GeminiのAPIキーかモデル名が正しくないようです（.env.local を確認）";
+  return fallback;
+}
+
+let client: GoogleGenAI | null = null;
+export function getGemini(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return null;
+  client ??= new GoogleGenAI({ apiKey });
+  return client;
+}
+
+/* ------------------------------------------------------------------ */
+/* 文脈の分析（付箋と矢印）                                              */
+/* ------------------------------------------------------------------ */
+
+const ANALYZE_INSTRUCTION = `あなたは講義や会議の聞き取りを手伝うアシスタントです。
+文字起こしの一区切り（chunk）を読み、内容を「付箋」に分けて、付箋どうしの関係を判断します。
+
+# 付箋
+- chunk の中の、意味のまとまり（主張・理由・例・話題）ごとに1枚。1つの chunk から1〜5枚。
+- text は話の要点を40文字以内で。話し言葉の「えー」「あの」や言い直しは取り除く。
+- sourceLineIndexes には、付箋の根拠になった lines の番号（0番から）だけを入れる。
+- 雑談やあいさつだけで中身がない部分は付箋にしない（何もなければ cards は空でよい）。
+- 新しい付箋の id は "n1", "n2", ... と順につける。
+
+# 関係（links）
+新しい付箋どうし、または新しい付箋と既存の付箋（recentCards）の間に、はっきりした関係があるときだけ矢印を引く。
+- cause: 因果。from が原因・理由、to が結果・結論。「〜だから」「その結果」「なぜなら」など。
+- example: 具体例。from が具体例、to が説明される一般論。
+- supplement: 補足。from が to を詳しくする・条件を付け足す。
+- contrast: 対比。from と to が反対・比較の関係（「しかし」「一方で」）。
+- 各矢印の reading には、from と to の付箋の内容で関係を一文にしたものを書く（向きの確認用）。
+  cause なら「（from の内容）だから（to の内容）」、example なら「（from）は（to）の例」、
+  supplement なら「（from）は（to）の補足」、contrast なら「（from）に対して（to）」。一文が不自然なら from と to を入れ替える。
+- 1枚の付箋から出る矢印は多くても2本。迷うものは引かない。
+- 既存の付箋を指すときは recentCards の id をそのまま使う。
+
+# 聞き間違いの補正（corrections）
+lines は音声認識で文字にした文のならび（0番から）。音声認識は同音異義語や似た音の言葉をよく間違える。
+- 前後の文や recentCards の話題から見て、明らかに聞き間違いだと分かる文だけを直し、{ index, text } で返す。
+  例：話題がプログラミングなのに「変数を観戦する」→「変数を宣言する」
+- 直すのは聞き間違えた言葉だけ。言い回しを整えたり、要約したり、内容を足したりしない。
+- 確信が持てないものは直さない。直すものが無ければ corrections は空でよい。
+- 否定・肯定や数値などの意味を変えない。補正は確認用の候補として返し、付箋と矢印は元の発言から判断する。`;
+
+/** Gemini に返してもらう形（idはまだ仮） */
+const GeminiAnalysis = z.object({
+  cards: z.array(z.object({ id: z.string(), text: z.string(), sourceLineIndexes: z.array(z.number().int()) })),
+  links: z.array(z.object({ reading: z.string(), from: z.string(), to: z.string(), type: RelationType })),
+  corrections: z.array(z.object({ index: z.number().int(), text: z.string() })),
+});
+
+/** Zod の形を Gemini に渡す JSON Schema にする（Gemini が使わない "$schema" は外す） */
+function jsonSchema(schema: z.ZodType) {
+  const json: Record<string, unknown> = { ...z.toJSONSchema(schema) };
+  delete json.$schema;
+  return json;
+}
+
+const ANALYSIS_JSON_SCHEMA = jsonSchema(GeminiAnalysis);
+
+export async function analyzeWithGemini(ai: GoogleGenAI, req: AnalyzeRequest): Promise<AnalyzeResponse> {
+  const response = await generate(ai, {
+    contents: JSON.stringify({ recentCards: req.recentCards, lines: linesOf(req), chunk: req.chunk }, null, 2),
+    config: {
+      systemInstruction: ANALYZE_INSTRUCTION,
+      responseMimeType: "application/json",
+      responseJsonSchema: ANALYSIS_JSON_SCHEMA,
+      temperature: 0.2,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }, // 考えすぎると遅いので控えめに（聞きながら使うため）
+    },
+  });
+  const raw = GeminiAnalysis.parse(JSON.parse(response.text ?? "{}"));
+  return toResponse(raw, req);
+}
+
+/** chunk を文に分けたもの（画面から lines が来ていればそれを使う） */
+function linesOf(req: AnalyzeRequest): string[] {
+  return req.lines ?? req.chunk.match(/[^。！？!?]+[。！？!?]?/g)?.map((s) => s.trim()).filter(Boolean) ?? [req.chunk];
+}
+
+/**
+ * 補正のうち、使ってよいものだけ残す
+ * - 範囲外の番号・元と同じ文・長さが大きく変わるもの（書き換えすぎ）は捨てる
+ */
+function acceptCorrections(raw: { index: number; text: string }[], lines: string[]) {
+  const seen = new Set<number>();
+  return raw.flatMap(({ index, text }) => {
+    const original = lines[index];
+    const fixed = text.trim();
+    if (original === undefined || !fixed || seen.has(index)) return [];
+    if (fixed.replace(/[。、！？\s]/g, "") === original.replace(/[。、！？\s]/g, "")) return [];
+    if (fixed.length > original.length * 1.6 + 6 || fixed.length < original.length * 0.5) return [];
+    seen.add(index);
+    return [{ index, text: fixed }];
+  });
+}
+
+/** 仮のidを本物のidに置き換え、つながらない矢印・重複・自分への矢印を捨てる */
+function toResponse(raw: z.infer<typeof GeminiAnalysis>, req: AnalyzeRequest): AnalyzeResponse {
+  const now = Date.now();
+  const base = `card-${now}-${Math.random().toString(36).slice(2, 7)}`;
+  const lines = linesOf(req);
+  const idMap = new Map<string, string>();
+  const cards: Card[] = [];
+  raw.cards.forEach((c, i) => {
+    const text = c.text.trim();
+    if (!text || idMap.has(c.id)) return;
+    const indexes = [...new Set(c.sourceLineIndexes)].sort((a, b) => a - b);
+    if (!indexes.length || indexes.some((index) => index < 0 || index >= lines.length)) return;
+    const id = `${base}-${i}`;
+    idMap.set(c.id, id);
+    const source = indexes.map((index) => lines[index]).join("\n");
+    cards.push({ id, text, source, createdAt: now + i });
+  });
+
+  const known = new Set(req.recentCards.map((c) => c.id));
+  const resolve = (id: string) => idMap.get(id) ?? (known.has(id) ? id : null);
+  const links: Link[] = [];
+  for (const l of raw.links) {
+    const from = resolve(l.from);
+    const to = resolve(l.to);
+    if (!from || !to || from === to) continue;
+    if (!idMap.has(l.from) && !idMap.has(l.to)) continue; // 既存どうしの矢印は今回は作らない
+    links.push({ id: `link-${from}-${to}-${l.type}`, from, to, type: l.type, status: "proposed" });
+  }
+  const causalPairs = new Set(links.filter((link) => link.type === "cause").map(({ from, to }) => JSON.stringify([from, to])));
+  const seen = new Set<string>();
+  const validLinks = links.filter(({ from, to, type }) => {
+    if (type === "cause" && causalPairs.has(JSON.stringify([to, from]))) return false;
+    const key = JSON.stringify([from, to]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return { cards, links: validLinks, corrections: acceptCorrections(raw.corrections, lines) };
+}
+
+/* ------------------------------------------------------------------ */
+/* 録音ファイルの文字起こし                                              */
+/* ------------------------------------------------------------------ */
+
+const TRANSCRIBE_PROMPT = `この音声を日本語で文字起こししてください。
+- 話された内容を省略せずに、話された順に書く。
+- 句読点を補い、1つの文ごとに sentences の1要素にする。
+- 「えー」「あのー」などのつなぎ言葉は取り除いてよいが、内容は要約しない。
+- 音声に話し声がなければ sentences は空にする。`;
+
+/** これより大きいファイルは Gemini の Files API にアップロードしてから使う */
+const INLINE_LIMIT = 15 * 1024 * 1024;
+
+export async function transcribeWithGemini(ai: GoogleGenAI, file: File): Promise<TranscribeResponse> {
+  const mimeType = file.type || "audio/mpeg";
+  let uploadedName: string | undefined;
+
+  try {
+    let audioPart;
+    if (file.size <= INLINE_LIMIT) {
+      const base64 = Buffer.from(await file.arrayBuffer()).toString("base64");
+      audioPart = createPartFromBase64(base64, mimeType);
+    } else {
+      let uploaded = await ai.files.upload({ file, config: { mimeType } });
+      uploadedName = uploaded.name;
+      if (!uploadedName) throw new Error("音声ファイルの準備に失敗しました");
+
+      // 大きいファイルは処理が終わるまで待つ
+      for (let i = 0; uploaded.state === FileState.PROCESSING && i < 60; i++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        uploaded = await ai.files.get({ name: uploadedName });
+      }
+      if (uploaded.state !== FileState.ACTIVE || !uploaded.uri) {
+        throw new Error("音声ファイルの準備に失敗しました");
+      }
+      audioPart = createPartFromUri(uploaded.uri, uploaded.mimeType ?? mimeType);
+    }
+
+    const response = await generate(ai, {
+      contents: [{ role: "user", parts: [audioPart, { text: TRANSCRIBE_PROMPT }] }],
+      config: {
+        responseMimeType: "application/json",
+        responseJsonSchema: jsonSchema(TranscribeResponse),
+        temperature: 0,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL }, // 書き起こしに考える必要はない
+      },
+    });
+    const parsed = TranscribeResponse.parse(JSON.parse(response.text ?? "{}"));
+    return { sentences: parsed.sentences.map((s) => s.trim()).filter(Boolean) };
+  } finally {
+    if (uploadedName) await ai.files.delete({ name: uploadedName }).catch(() => {});
+  }
+}
