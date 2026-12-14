@@ -1,4 +1,4 @@
-import { AnalyzeResponse, MAX_ANALYZE_LINE_LENGTH, TranscribeResponse, type AnalyzeRequest } from "./schema";
+import { AnalyzeResponse, MAX_ANALYZE_LINE_LENGTH, TranscribeResponse, type AnalyzeRequest, type ReviewLinksRequest } from "./schema";
 
 /** エラーの返り値から、画面に出すメッセージを取り出す */
 async function errorMessage(res: Response, fallback: string) {
@@ -7,7 +7,7 @@ async function errorMessage(res: Response, fallback: string) {
 }
 
 /** 画面側から /api/analyze を呼ぶ */
-export async function analyzeChunk(req: AnalyzeRequest, signal?: AbortSignal): Promise<AnalyzeResponse> {
+export async function analyzeChunk(req: AnalyzeRequest | ReviewLinksRequest, signal?: AbortSignal): Promise<AnalyzeResponse> {
   const res = await fetch("/api/analyze", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

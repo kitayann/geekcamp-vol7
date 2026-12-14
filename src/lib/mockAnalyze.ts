@@ -1,4 +1,4 @@
-import type { AnalyzeRequest, AnalyzeResponse, Card, Link } from "./schema";
+import type { AnalyzeRequest, AnalyzeResponse, Card, Link, ReviewLinksRequest } from "./schema";
 
 /**
  * AIの代わりのダミー処理（GEMINI_API_KEY が無いときに使う）
@@ -49,4 +49,17 @@ function guess(text: string): { type: Link["type"]; newIsFrom: boolean } | null 
   if (/^(しかし|一方で|でも[、,\s]|逆に[、,\s]|ただし)/.test(text)) return { type: "contrast", newIsFrom: true };
   if (/^(補足すると|付け加えると|なお[、,\s])/.test(text)) return { type: "supplement", newIsFrom: true };
   return null;
+}
+
+export function mockReviewLinks(req: ReviewLinksRequest) {
+  const normalize = (text: string) => text.replace(/[。、！？!?\s]/g, "");
+  if (normalize(req.previousText) === normalize(req.card.text)) return req.links;
+  const relation = guess(req.card.text);
+  if (!relation) return [];
+  const id = req.card.id;
+  return req.neighbors.map((neighbor) => ({
+    from: relation.newIsFrom ? id : neighbor.id,
+    to: relation.newIsFrom ? neighbor.id : id,
+    type: relation.type,
+  }));
 }

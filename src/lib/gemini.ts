@@ -9,12 +9,13 @@ import {
 } from "@google/genai";
 import { z } from "zod";
 import {
+  Link,
   RelationType,
   TranscribeResponse,
   type AnalyzeRequest,
   type AnalyzeResponse,
   type Card,
-  type Link,
+  type ReviewLinksRequest,
 } from "./schema";
 
 /**
@@ -124,6 +125,7 @@ export async function analyzeWithGemini(ai: GoogleGenAI, req: AnalyzeRequest): P
       recentCards: req.recentCards,
       lines: linesOf(req),
       chunk: rebuilding ? undefined : req.chunk,
+      manuallyHandled: rebuilding ? req.manuallyHandled : undefined,
     }),
     config: {
       systemInstruction: rebuilding
@@ -134,6 +136,7 @@ export async function analyzeWithGemini(ai: GoogleGenAI, req: AnalyzeRequest): P
 - 繰り返しは統合し、主張・理由・結果・反対意見・条件・決定事項・未決事項を残す。
 - 異なる具体例は一つずつ独立した付箋にし、それぞれ一般論からつなぐ。
 - recentCards はそのまま残る過去の付箋。新旧にまたがる明確な関係も探す。
+- manuallyHandled の付箋の要点は、既に手で編集または削除された内容。同じ要点を新規の付箋として作り直さない。同じ発言の別の要点は残す。
 - 聞き間違いはこの処理では補正せず、corrections は空配列にする。`
         : ANALYZE_INSTRUCTION,
       responseMimeType: "application/json",
@@ -150,6 +153,46 @@ export async function analyzeWithGemini(ai: GoogleGenAI, req: AnalyzeRequest): P
 function linesOf(req: AnalyzeRequest): string[] {
   if (req.mode === "rebuild") return req.lines;
   return req.lines ?? req.chunk.match(/[^。！？!?]+[。！？!?]?/g)?.map((s) => s.trim()).filter(Boolean) ?? [req.chunk];
+}
+
+const ReviewedLinks = z.object({ links: z.array(Link.pick({ from: true, to: true, type: true })) });
+const REVIEW_LINKS_JSON_SCHEMA = jsonSchema(ReviewedLinks);
+
+export async function reviewLinksWithGemini(ai: GoogleGenAI, req: ReviewLinksRequest): Promise<Link[]> {
+  const response = await generate(ai, {
+    contents: JSON.stringify(req),
+    config: {
+      systemInstruction: `編集後の card と neighbors の内容を読み、既存の links を見直す。
+card と、その付箋が元からつながっていた相手との関係だけを調べる。neighbors 同士には矢印を作らない。
+根拠が残る関係は維持し、関係の種類や向きが変われば変更し、根拠がなくなったものは省く。
+同じ話題に触れているだけでは関係と見なさない。付箋のIDをそのまま使う。
+cause は原因から結果、example は一般論から具体例、supplement は補足する付箋から補足される付箋。
+contrast は対比で、向きは問わず一組につき一つだけ。維持・変更後の矢印をすべて links に返す。`,
+      responseMimeType: "application/json",
+      responseJsonSchema: REVIEW_LINKS_JSON_SCHEMA,
+      temperature: 0.2,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+    },
+  });
+  return resolveReviewedLinks(req, ReviewedLinks.parse(JSON.parse(response.text ?? "{}")).links);
+}
+
+export function resolveReviewedLinks(req: ReviewLinksRequest, links: z.infer<typeof ReviewedLinks>["links"]): Link[] {
+  const id = req.card.id;
+  const neighborIds = new Set(req.neighbors.map((card) => card.id));
+  const priorNeighbors = new Set(req.links.flatMap(({ from, to }) => from === id ? [to] : to === id ? [from] : []));
+  const keyOf = ({ from, to, type }: z.infer<typeof ReviewedLinks>["links"][number]) =>
+    JSON.stringify([type, ...(type === "contrast" ? [from, to].sort() : [from, to])]);
+  const previous = new Map(req.links.map((link) => [keyOf(link), link]));
+  const seen = new Set<string>();
+  return links.flatMap((link) => {
+    const other = link.from === id ? link.to : link.to === id ? link.from : null;
+    if (!other || other === id || !priorNeighbors.has(other) || !neighborIds.has(other)) return [];
+    const key = keyOf(link);
+    if (seen.has(key)) return [];
+    seen.add(key);
+    return [previous.get(key) ?? { ...link, id: `link-${link.from}-${link.to}-${link.type}`, status: "proposed" }];
+  });
 }
 
 /**

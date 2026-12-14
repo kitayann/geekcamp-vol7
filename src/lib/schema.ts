@@ -46,6 +46,15 @@ export type Link = z.infer<typeof Link>;
 
 /** POST /api/analyze に送るもの */
 export const MAX_ANALYZE_LINE_LENGTH = 1000;
+export const MAX_CARD_TEXT_LENGTH = 1000;
+export const ReviewLinksRequest = z.object({
+  mode: z.literal("review-links"),
+  card: Card.pick({ id: true, text: true }).extend({ text: z.string().trim().min(1).max(MAX_CARD_TEXT_LENGTH) }),
+  previousText: z.string().min(1),
+  neighbors: z.array(Card.pick({ id: true, text: true })).max(5000),
+  links: z.array(Link).max(10_000),
+});
+export type ReviewLinksRequest = z.infer<typeof ReviewLinksRequest>;
 const ChunkRequest = z.object({
   mode: z.literal("chunk").optional(),
   chunk: z.string().min(1).max(5000), // 区切った文字起こし
@@ -59,6 +68,7 @@ export const AnalyzeRequest = z.union([
     lines: z.array(z.string().min(1).max(MAX_ANALYZE_LINE_LENGTH)).min(1).max(5000)
       .refine((lines) => lines.reduce((length, line) => length + line.length, 0) <= 250_000),
     recentCards: z.array(Card.pick({ id: true, text: true })).max(5000),
+    manuallyHandled: z.array(Card.pick({ text: true, source: true })).max(5000).optional(),
   }),
 ]);
 export type AnalyzeRequest = z.infer<typeof AnalyzeRequest>;

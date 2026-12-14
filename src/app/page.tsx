@@ -5,7 +5,7 @@ import { Board } from "@/components/board/Board";
 import { useMicCapture } from "@/hooks/useMicCapture";
 import { useSpeech } from "@/hooks/useSpeech";
 import { analyzeChunk, groupSentences, splitAnalyzeLine, transcribeFile, withPeriod } from "@/lib/api";
-import { MAX_AUDIO_BYTES, RELATION_COLORS, RELATION_LABELS, type Card, type Link } from "@/lib/schema";
+import { MAX_AUDIO_BYTES, MAX_CARD_TEXT_LENGTH, RELATION_COLORS, RELATION_LABELS, type Card, type Link } from "@/lib/schema";
 
 type TranscriptLine = {
   id: string;
@@ -23,6 +23,7 @@ type FailedChunk = {
 
 type FileAnalysis = { name: string; sentenceCount: number; failedIds: string[] };
 type BoardCard = Card & { lineIds: string[]; order: number };
+type CardAction = { card: Card; kind: "edit" | "delete"; busy?: boolean; error?: string };
 const REBUILD_INTERVAL_MS = 60_000;
 
 function associateCards(cards: Card[], lineIds: string[]): BoardCard[] {
@@ -42,6 +43,7 @@ function associateCards(cards: Card[], lineIds: string[]): BoardCard[] {
 export default function Home() {
   const [cards, setCards] = useState<Card[]>([]);
   const [links, setLinks] = useState<Link[]>([]);
+  const [cardAction, setCardAction] = useState<CardAction | null>(null);
   const [pending, setPending] = useState(0);
   const [apiError, setApiError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -57,6 +59,9 @@ export default function Home() {
   const [micStarting, setMicStarting] = useState(false);
   const micStartingRef = useRef(false);
   const cardsRef = useRef<BoardCard[]>([]);
+  const linksRef = useRef<Link[]>([]);
+  const manualCardsRef = useRef(new Map<string, BoardCard>());
+  const cardActionPending = useRef(false);
   const rebuiltLinesRef = useRef(new Set<string>());
   const queueRef = useRef<Promise<unknown>>(Promise.resolve());
   const linesRef = useRef<TranscriptLine[]>([]);
@@ -66,6 +71,10 @@ export default function Home() {
   const updateCards = useCallback((next: BoardCard[]) => {
     cardsRef.current = next.sort((a, b) => a.order - b.order);
     setCards(cardsRef.current);
+  }, []);
+  const updateLinks = useCallback((next: Link[]) => {
+    linksRef.current = next;
+    setLinks(next);
   }, []);
 
   useEffect(() => {
@@ -116,7 +125,7 @@ export default function Home() {
         }, signal);
         if (signal.aborted) return false;
         updateCards([...cardsRef.current, ...associateCards(res.cards, lineIds)]);
-        setLinks((prev) => [...prev, ...res.links]);
+        updateLinks([...linksRef.current, ...res.links]);
         if (res.corrections.length && lineTexts.length === ids.length) {
           const fixes = new Map(res.corrections.map((c) => [ids[c.index], c.text]));
           linesRef.current = linesRef.current.map((l) =>
@@ -143,7 +152,7 @@ export default function Home() {
     });
     queueRef.current = job;
     return job;
-  }, [updateCards]);
+  }, [updateCards, updateLinks]);
 
   const rebuild = useCallback((lineIds: string[]) => {
     const signal = analysisScopeRef.current?.signal;
@@ -155,18 +164,25 @@ export default function Home() {
       try {
         const byId = new Map(linesRef.current.map((line) => [line.id, line.text]));
         const lines = lineIds.map((id) => byId.get(id)!);
-        const retained = cardsRef.current.filter((card) => !card.lineIds.some((id) => selected.has(id)));
+        const manual = manualCardsRef.current;
+        const handled = [...manual.values()].filter((card) => card.lineIds.some((id) => selected.has(id)));
+        const retained = cardsRef.current.filter((card) => manual.has(card.id) || !card.lineIds.some((id) => selected.has(id)));
         const retainedIds = new Set(retained.map((card) => card.id));
         const res = await analyzeChunk({
           mode: "rebuild",
           lines,
           recentCards: retained.slice(-5000).map(({ id, text }) => ({ id, text })),
+          manuallyHandled: handled.map(({ text, source }) => ({ text, source })),
         }, signal);
         if (signal.aborted) return;
-        updateCards([...retained, ...associateCards(res.cards, lineIds)]);
-        setLinks((previous) => [
-          ...previous.filter((link) => retainedIds.has(link.from) && retainedIds.has(link.to)),
-          ...res.links,
+        const generated = associateCards(res.cards, lineIds).filter((card) =>
+          !handled.some((prior) => prior.text === card.text && (prior.order === card.order || prior.source === card.source)),
+        );
+        updateCards([...retained, ...generated]);
+        const liveIds = new Set([...retainedIds, ...generated.map(({ id }) => id)]);
+        updateLinks([
+          ...linksRef.current.filter((link) => retainedIds.has(link.from) && retainedIds.has(link.to)),
+          ...res.links.filter((link) => liveIds.has(link.from) && liveIds.has(link.to)),
         ]);
         lineIds.forEach((id) => rebuiltLinesRef.current.add(id));
         setFailedChunks((previous) => Object.fromEntries(
@@ -180,7 +196,56 @@ export default function Home() {
         if (!signal.aborted) setPending((n) => n - 1);
       }
     });
-  }, [updateCards]);
+  }, [updateCards, updateLinks]);
+
+  const openCardAction = useCallback((id: string, kind: CardAction["kind"]) => {
+    const card = cardsRef.current.find((item) => item.id === id);
+    if (card) setCardAction({ card, kind });
+  }, []);
+
+  const applyCardAction = (action: CardAction, text: string) => {
+    const signal = analysisScopeRef.current?.signal;
+    if (!signal || signal.aborted || cardActionPending.current) return;
+    cardActionPending.current = true;
+    setCardAction({ ...action, busy: true, error: undefined });
+    setPending((n) => n + 1);
+    queueRef.current = queueRef.current.then(async () => {
+      if (signal.aborted) return;
+      try {
+        const id = action.card.id;
+        const card = cardsRef.current.find((item) => item.id === id);
+        if (!card) throw new Error("再構築で付箋が入れ替わりました。ボードから選び直してください。");
+        if (action.kind === "edit" && (!text || text.length > MAX_CARD_TEXT_LENGTH)) {
+          throw new Error(`付箋の内容を1〜${MAX_CARD_TEXT_LENGTH}文字で入力してください。`);
+        }
+        if (action.kind === "edit" && text === card.text) {
+          setCardAction(null);
+          return;
+        }
+        const incident = linksRef.current.filter((link) => link.from === id || link.to === id);
+        const neighborIds = new Set(incident.map((link) => link.from === id ? link.to : link.from));
+        const neighbors = cardsRef.current.filter((item) => neighborIds.has(item.id))
+          .map(({ id, text }) => ({ id, text }));
+        const updated = action.kind === "edit" && neighbors.length
+          ? (await analyzeChunk({ mode: "review-links", card: { id, text }, previousText: card.text, neighbors, links: incident }, signal)).links
+          : [];
+        if (signal.aborted) return;
+        if (!manualCardsRef.current.has(id)) manualCardsRef.current.set(id, card);
+        updateCards(action.kind === "delete"
+          ? cardsRef.current.filter((item) => item.id !== id)
+          : cardsRef.current.map((item) => item.id === id ? { ...item, text } : item));
+        updateLinks([...linksRef.current.filter((link) => link.from !== id && link.to !== id), ...updated]);
+        setCardAction(null);
+      } catch (e) {
+        if (!signal.aborted) {
+          setCardAction({ ...action, busy: false, error: e instanceof Error ? e.message : String(e) });
+        }
+      } finally {
+        cardActionPending.current = false;
+        if (!signal.aborted) setPending((n) => n - 1);
+      }
+    });
+  };
 
   const reviewSuggestion = (id: string, apply: boolean) => {
     linesRef.current = linesRef.current.map((line) => {
@@ -405,7 +470,7 @@ export default function Home() {
 
       <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[1fr_340px]">
         <section className="min-h-[400px]">
-          <Board cards={cards} links={links} />
+          <Board cards={cards} links={links} onManageCard={openCardAction} />
         </section>
 
         <aside className="flex min-h-0 flex-col border-l border-gray-200 dark:border-gray-700">
@@ -501,7 +566,64 @@ export default function Home() {
           </form>
         </aside>
       </div>
+      {cardAction && (
+        <CardActionDialog
+          key={cardAction.card.id}
+          action={cardAction}
+          onCancel={() => setCardAction(null)}
+          onSubmit={(text) => applyCardAction(cardAction, text)}
+        />
+      )}
     </main>
+  );
+}
+
+function CardActionDialog({
+  action, onCancel, onSubmit,
+}: {
+  action: CardAction;
+  onCancel: () => void;
+  onSubmit: (text: string) => void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const editing = action.kind === "edit";
+  useEffect(() => {
+    const dialog = ref.current;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, []);
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby="card-action-title"
+      onCancel={(e) => { e.preventDefault(); if (!action.busy) onCancel(); }}
+      className="m-auto w-11/12 max-w-md rounded-lg border border-gray-300 bg-white p-5 text-gray-900 shadow-xl backdrop:bg-black/40 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
+    >
+      <form onSubmit={(e) => {
+        e.preventDefault();
+        onSubmit(String(new FormData(e.currentTarget).get("text") ?? "").trim());
+      }} className="space-y-4">
+        <h2 id="card-action-title" className="font-bold">{editing ? "付箋を編集" : "付箋を削除"}</h2>
+        {editing ? (
+          <textarea
+            name="text" aria-label="付箋の内容" defaultValue={action.card.text}
+            required maxLength={MAX_CARD_TEXT_LENGTH} rows={4} readOnly={action.busy}
+            className="w-full rounded border border-gray-400 p-2"
+          />
+        ) : (
+          <p className="wrap-anywhere text-sm">「{action.card.text}」と、つながっている矢印を削除します。</p>
+        )}
+        {action.error && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{action.error}</p>}
+        <div className="flex justify-end gap-2">
+          <button type="button" onClick={onCancel} disabled={action.busy} className="rounded border px-3 py-1.5 disabled:opacity-50">
+            キャンセル
+          </button>
+          <button type="submit" disabled={action.busy} className={`rounded px-3 py-1.5 text-white disabled:opacity-50 ${editing ? "bg-blue-700" : "bg-red-700"}`}>
+            {action.busy ? "処理中…" : editing ? "保存" : "削除"}
+          </button>
+        </div>
+      </form>
+    </dialog>
   );
 }
 

@@ -23,10 +23,13 @@ const CARD_WIDTH = 220;
 const COLUMN_GAP = 58;
 const ROW_GAP = 46;
 const BOARD_MARGIN = 24;
-const cardHeight = (text: string) => 18 + Math.ceil(text.length / 13) * 21;
+const cardHeight = (text: string) => 18 + text.split("\n").reduce(
+  (height, line) => height + Math.max(1, Math.ceil(line.length / 12)) * 21, 0,
+);
 
 type Port = { id: string; side: Position; offset: number; type: "source" | "target" };
-type CardNode = Node<{ text: string; source: string; ports: Port[] }, "card">;
+type ManageCard = (id: string, kind: "edit" | "delete") => void;
+type CardNode = Node<{ text: string; source: string; ports: Port[]; onManageCard: ManageCard }, "card">;
 type RelationEdge = Edge<{
   route: "horizontal" | "vertical" | "diagonal";
   bend?: { startY: number; endY: number; gutter?: number };
@@ -149,7 +152,7 @@ function packRows(rows: Card[][], links: Link[], columns: number) {
   return [...packed, ...band];
 }
 
-function buildGraph(cards: Card[], links: Link[], columns: number) {
+function buildGraph(cards: Card[], links: Link[], columns: number, onManageCard: ManageCard) {
   const cardIds = new Set(cards.map(({ id }) => id));
   const validLinks = links.filter(({ from, to }) => from !== to && cardIds.has(from) && cardIds.has(to));
   const rows = packRows(layout(cards, validLinks, columns), validLinks, columns);
@@ -164,8 +167,9 @@ function buildGraph(cards: Card[], links: Link[], columns: number) {
       nodes.set(card.id, {
         id: card.id,
         type: "card",
+        className: "[&:has([data-card-actions-open])]:z-10!",
         position: { x: column * (CARD_WIDTH + COLUMN_GAP), y },
-        data: { text: card.text, source: card.source, ports: [] },
+        data: { text: card.text, source: card.source, ports: [], onManageCard },
       });
       height = Math.max(height, cardHeight(card.text));
     });
@@ -284,14 +288,69 @@ function RelationEdgeView({
 
 function CardNodeView({ id, data }: NodeProps<CardNode>) {
   const updateNodeInternals = useUpdateNodeInternals();
+  const actionsRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const [actionsOpen, setActionsOpen] = useState(false);
   useEffect(() => updateNodeInternals(id), [data.ports, id, updateNodeInternals]);
+
+  useEffect(() => {
+    if (!actionsOpen) return;
+    function closeOnOutsidePointer(event: PointerEvent) {
+      if (actionsRef.current && !event.composedPath().includes(actionsRef.current)) setActionsOpen(false);
+    }
+    document.addEventListener("pointerdown", closeOnOutsidePointer);
+    return () => document.removeEventListener("pointerdown", closeOnOutsidePointer);
+  }, [actionsOpen]);
+
+  function chooseAction(kind: "edit" | "delete") {
+    setActionsOpen(false);
+    triggerRef.current?.focus();
+    data.onManageCard(id, kind);
+  }
+
   return (
     <div
-      title={data.source}
-      className="rounded border border-[#e6c84a] bg-[#ffe878] px-3 py-2 text-left text-sm leading-[21px] text-[#2b2310] shadow-sm wrap-anywhere"
+      className="group/card relative rounded border border-[#e6c84a] bg-[#ffe878] py-2 pr-8 pl-3 text-left text-sm leading-[21px] text-[#2b2310] shadow-sm wrap-anywhere"
       style={{ width: CARD_WIDTH }}
+      onMouseLeave={() => setActionsOpen(false)}
     >
-      {data.text}
+      <p title={data.source} className="whitespace-pre-wrap">{data.text}</p>
+      <div
+        ref={actionsRef}
+        data-card-actions-open={actionsOpen ? "" : undefined}
+        className="nodrag nopan absolute top-1 right-1"
+        onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setActionsOpen(false); }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && actionsOpen) {
+            event.stopPropagation();
+            setActionsOpen(false);
+            triggerRef.current?.focus();
+          }
+        }}
+      >
+        <button
+          ref={triggerRef}
+          type="button"
+          aria-label="付箋の操作"
+          aria-expanded={actionsOpen}
+          onClick={() => setActionsOpen(!actionsOpen)}
+          className={`flex size-6 items-center justify-center rounded text-lg leading-none hover:bg-[#f5d74e]
+            focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover/card:pointer-events-auto group-hover/card:opacity-100
+            ${actionsOpen ? "" : "pointer-events-none opacity-0"}`}
+        >
+          <span aria-hidden>⋮</span>
+        </button>
+        {actionsOpen && (
+          <div className="absolute top-full right-0 z-10 min-w-20 rounded border border-gray-200 bg-white p-1 text-xs text-gray-900 shadow-md">
+            <button type="button" className="block w-full rounded px-2 py-1 text-left hover:bg-gray-100 focus-visible:bg-gray-100" onClick={() => chooseAction("edit")}>
+              編集
+            </button>
+            <button type="button" className="block w-full rounded px-2 py-1 text-left text-red-800 hover:bg-red-50 focus-visible:bg-red-50" onClick={() => chooseAction("delete")}>
+              削除
+            </button>
+          </div>
+        )}
+      </div>
       {data.ports.map(({ id, side, offset, type }) => (
         <Handle
           key={id}
@@ -313,7 +372,7 @@ function CardNodeView({ id, data }: NodeProps<CardNode>) {
 const nodeTypes = { card: CardNodeView };
 const edgeTypes = { relation: RelationEdgeView };
 
-export function Board({ cards, links }: { cards: Card[]; links: Link[] }) {
+export function Board({ cards, links, onManageCard }: { cards: Card[]; links: Link[]; onManageCard: ManageCard }) {
   const boardRef = useRef<HTMLDivElement>(null);
   const [columns, setColumns] = useState(1);
   useEffect(() => {
@@ -326,11 +385,13 @@ export function Board({ cards, links }: { cards: Card[]; links: Link[] }) {
     observer.observe(board);
     return () => observer.disconnect();
   }, []);
-  const { nodes, edges } = useMemo(() => buildGraph(cards, links, columns), [cards, links, columns]);
+  const { nodes, edges } = useMemo(
+    () => buildGraph(cards, links, columns, onManageCard), [cards, links, columns, onManageCard],
+  );
   return (
     <div ref={boardRef} className="h-full w-full">
       <ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
-        nodesDraggable={false} defaultViewport={{ x: BOARD_MARGIN, y: 64, zoom: 1 }}>
+        nodesDraggable={false} deleteKeyCode={null} defaultViewport={{ x: BOARD_MARGIN, y: 64, zoom: 1 }}>
         <Background />
         <Controls showInteractive={false} />
         <Panel position="top-left">
