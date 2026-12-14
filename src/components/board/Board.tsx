@@ -18,6 +18,7 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { RELATION_COLORS, RELATION_LABELS, RelationType, type Card, type Link } from "@/lib/schema";
+import { saveBoardImage } from "./exportImage";
 
 const CARD_WIDTH = 220;
 const COLUMN_GAP = 58;
@@ -283,7 +284,17 @@ function RelationEdgeView({
       labelY = startY;
     }
   }
-  return <BaseEdge {...{ id, path, labelX, labelY, markerStart, markerEnd, style, label, labelStyle, labelBgStyle }} />;
+  return (
+    <g
+      data-image-edge
+      data-label={typeof label === "string" ? label : undefined}
+      data-label-x={labelX}
+      data-label-y={labelY}
+      data-arrow-start={markerStart ? "" : undefined}
+    >
+      <BaseEdge {...{ id, path, labelX, labelY, markerStart, markerEnd, style, label, labelStyle, labelBgStyle }} />
+    </g>
+  );
 }
 
 function CardNodeView({ id, data }: NodeProps<CardNode>) {
@@ -310,11 +321,12 @@ function CardNodeView({ id, data }: NodeProps<CardNode>) {
 
   return (
     <div
+      data-image-card
       className="group/card relative rounded border border-[#e6c84a] bg-[#ffe878] py-2 pr-8 pl-3 text-left text-sm leading-[21px] text-[#2b2310] shadow-sm wrap-anywhere"
       style={{ width: CARD_WIDTH }}
       onMouseLeave={() => setActionsOpen(false)}
     >
-      <p title={data.source} className="whitespace-pre-wrap">{data.text}</p>
+      <p data-image-card-text title={data.source} className="whitespace-pre-wrap">{data.text}</p>
       <div
         ref={actionsRef}
         data-card-actions-open={actionsOpen ? "" : undefined}
@@ -375,6 +387,8 @@ const edgeTypes = { relation: RelationEdgeView };
 export function Board({ cards, links, onManageCard }: { cards: Card[]; links: Link[]; onManageCard: ManageCard }) {
   const boardRef = useRef<HTMLDivElement>(null);
   const [columns, setColumns] = useState(1);
+  const [savingImage, setSavingImage] = useState(false);
+  const [imageStatus, setImageStatus] = useState("");
   useEffect(() => {
     const board = boardRef.current;
     if (!board) return;
@@ -388,21 +402,44 @@ export function Board({ cards, links, onManageCard }: { cards: Card[]; links: Li
   const { nodes, edges } = useMemo(
     () => buildGraph(cards, links, columns, onManageCard), [cards, links, columns, onManageCard],
   );
+
+  const downloadImage = async () => {
+    if (!boardRef.current || savingImage) return;
+    setSavingImage(true);
+    setImageStatus("");
+    try {
+      await saveBoardImage(boardRef.current);
+      setImageStatus("PNGをダウンロードしました");
+    } catch {
+      setImageStatus("画像を保存できませんでした");
+    } finally {
+      setSavingImage(false);
+    }
+  };
   return (
     <div ref={boardRef} className="h-full w-full">
       <ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
         nodesDraggable={false} deleteKeyCode={null} defaultViewport={{ x: BOARD_MARGIN, y: 64, zoom: 1 }}>
         <Background />
         <Controls showInteractive={false} />
-        <Panel position="top-left">
-          <ul className="flex flex-wrap gap-x-3 gap-y-1 rounded bg-white/90 px-3 py-2 text-xs text-gray-700 shadow">
-            {RelationType.options.map((type) => (
-              <li key={type} className="flex items-center gap-1" style={{ color: RELATION_COLORS[type] }}>
-                <span aria-hidden>{type === "contrast" ? "↔" : "→"}</span>
-                {RELATION_LABELS[type]}
-              </li>
-            ))}
-          </ul>
+        <Panel position="top-left" className="max-w-[90%]">
+          <div className="flex flex-wrap items-center gap-2">
+            <ul className="flex flex-wrap gap-x-3 gap-y-1 rounded bg-white/90 px-3 py-2 text-xs text-gray-700 shadow">
+              {RelationType.options.map((type) => (
+                <li key={type} className="flex items-center gap-1" style={{ color: RELATION_COLORS[type] }}>
+                  <span aria-hidden>{type === "contrast" ? "↔" : "→"}</span>
+                  {RELATION_LABELS[type]}
+                </li>
+              ))}
+            </ul>
+            <button type="button" disabled={!cards.length || savingImage} onClick={() => void downloadImage()}
+              className="rounded bg-white/90 px-3 py-2 text-xs font-medium text-gray-700 shadow disabled:opacity-50">
+              {savingImage ? "保存中…" : "画像を保存"}
+            </button>
+          </div>
+          <p role="status" className={imageStatus ? "mt-1 w-fit rounded bg-white/90 px-2 py-1 text-xs text-gray-700" : "sr-only"}>
+            {imageStatus}
+          </p>
         </Panel>
       </ReactFlow>
     </div>

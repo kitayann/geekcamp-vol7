@@ -53,6 +53,7 @@ export default function Home() {
   const [failedChunks, setFailedChunks] = useState<Record<string, FailedChunk>>({});
   const [failedRebuild, setFailedRebuild] = useState<{ lineIds: string[]; message: string } | null>(null);
   const [tab, setTab] = useState<"transcript" | "relations">("transcript");
+  const [copyStatus, setCopyStatus] = useState("");
   const [geminiAvailable, setGeminiAvailable] = useState<boolean | null>(null);
   const [sensitivity, setSensitivity] = useState(0.5);
   const [micId, setMicId] = useState(""); // 空なら既定のマイク
@@ -76,6 +77,17 @@ export default function Home() {
     linksRef.current = next;
     setLinks(next);
   }, []);
+
+  const copyTranscript = async () => {
+    const text = linesRef.current.map((line) => line.text).join("\n");
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyStatus("全文をコピーしました");
+    } catch {
+      setCopyStatus("コピーできませんでした");
+    }
+  };
 
   useEffect(() => {
     const scope = new AbortController();
@@ -474,26 +486,41 @@ export default function Home() {
         </section>
 
         <aside className="flex min-h-0 flex-col border-l border-gray-200 dark:border-gray-700">
-          <div className="flex gap-1 px-3 pt-3" role="tablist">
-            {(
-              [
-                ["transcript", `文字起こし（${lines.length}）`],
-                ["relations", `関係（${links.length}）`],
-              ] as const
-            ).map(([key, label]) => (
+          <div className="flex flex-wrap items-end justify-between gap-1 px-3 pt-3">
+            <div className="flex gap-1" role="tablist">
+              {(
+                [
+                  ["transcript", `文字起こし（${lines.length}）`],
+                  ["relations", `関係（${links.length}）`],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  role="tab"
+                  aria-selected={tab === key}
+                  onClick={() => setTab(key)}
+                  className={`rounded-t px-3 py-1 text-sm font-bold ${
+                    tab === key ? "bg-gray-200 dark:bg-gray-700" : "text-gray-500"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {tab === "transcript" && (
               <button
-                key={key}
-                role="tab"
-                aria-selected={tab === key}
-                onClick={() => setTab(key)}
-                className={`rounded-t px-3 py-1 text-sm font-bold ${
-                  tab === key ? "bg-gray-200 dark:bg-gray-700" : "text-gray-500"
-                }`}
+                type="button"
+                disabled={!lines.length}
+                onClick={() => void copyTranscript()}
+                className="mb-1 rounded border border-gray-300 px-2 py-1 text-xs dark:border-gray-600 disabled:opacity-50"
               >
-                {label}
+                全文コピー
               </button>
-            ))}
+            )}
           </div>
+          <p role="status" className={copyStatus && tab === "transcript" ? "px-3 pb-1 text-xs text-gray-500" : "sr-only"}>
+            {tab === "transcript" ? copyStatus : ""}
+          </p>
 
           {tab === "transcript" ? (
             <ol className="flex-1 overflow-auto border-t border-gray-200 px-4 py-2 text-sm dark:border-gray-700">
