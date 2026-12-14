@@ -84,13 +84,13 @@ const ANALYZE_INSTRUCTION = `あなたは講義や会議の聞き取りを手伝
 # 関係（links）
 新しい付箋どうし、または新しい付箋と既存の付箋（recentCards）の間に、はっきりした関係があるときだけ矢印を引く。
 - cause: 因果。from が原因・理由、to が結果・結論。「〜だから」「その結果」「なぜなら」など。
-- example: 具体例。from が具体例、to が説明される一般論。
+- example: 具体例。from が一般論、to がその具体例。
 - supplement: 補足。from が to を詳しくする・条件を付け足す。
 - contrast: 対比。from と to が反対・比較の関係（「しかし」「一方で」）。
 - 各矢印の reading には、from と to の付箋の内容で関係を一文にしたものを書く（向きの確認用）。
-  cause なら「（from の内容）だから（to の内容）」、example なら「（from）は（to）の例」、
+  cause なら「（from の内容）だから（to の内容）」、example なら「（to）は（from）の例」、
   supplement なら「（from）は（to）の補足」、contrast なら「（from）に対して（to）」。一文が不自然なら from と to を入れ替える。
-- 1枚の付箋から出る矢印は多くても2本。迷うものは引かない。
+- 根拠のある関係は残す。特に一つの一般論を支える具体例が複数あれば、各例へ矢印を引く。迷うものは引かない。
 - 既存の付箋を指すときは recentCards の id をそのまま使う。
 
 # 聞き間違いの補正（corrections）
@@ -118,10 +118,24 @@ function jsonSchema(schema: z.ZodType) {
 const ANALYSIS_JSON_SCHEMA = jsonSchema(GeminiAnalysis);
 
 export async function analyzeWithGemini(ai: GoogleGenAI, req: AnalyzeRequest): Promise<AnalyzeResponse> {
+  const rebuilding = req.mode === "rebuild";
   const response = await generate(ai, {
-    contents: JSON.stringify({ recentCards: req.recentCards, lines: linesOf(req), chunk: req.chunk }, null, 2),
+    contents: JSON.stringify({
+      recentCards: req.recentCards,
+      lines: linesOf(req),
+      chunk: rebuilding ? undefined : req.chunk,
+    }),
     config: {
-      systemInstruction: ANALYZE_INSTRUCTION,
+      systemInstruction: rebuilding
+        ? `${ANALYZE_INSTRUCTION}
+
+# 再構築モード
+- lines の全文を読み、新しい付箋を作り直す。上記の chunk 当たり5枚という上限は適用しない。
+- 繰り返しは統合し、主張・理由・結果・反対意見・条件・決定事項・未決事項を残す。
+- 異なる具体例は一つずつ独立した付箋にし、それぞれ一般論からつなぐ。
+- recentCards はそのまま残る過去の付箋。新旧にまたがる明確な関係も探す。
+- 聞き間違いはこの処理では補正せず、corrections は空配列にする。`
+        : ANALYZE_INSTRUCTION,
       responseMimeType: "application/json",
       responseJsonSchema: ANALYSIS_JSON_SCHEMA,
       temperature: 0.2,
@@ -134,6 +148,7 @@ export async function analyzeWithGemini(ai: GoogleGenAI, req: AnalyzeRequest): P
 
 /** chunk を文に分けたもの（画面から lines が来ていればそれを使う） */
 function linesOf(req: AnalyzeRequest): string[] {
+  if (req.mode === "rebuild") return req.lines;
   return req.lines ?? req.chunk.match(/[^。！？!?]+[。！？!?]?/g)?.map((s) => s.trim()).filter(Boolean) ?? [req.chunk];
 }
 
@@ -169,7 +184,7 @@ function toResponse(raw: z.infer<typeof GeminiAnalysis>, req: AnalyzeRequest): A
     const id = `${base}-${i}`;
     idMap.set(c.id, id);
     const source = indexes.map((index) => lines[index]).join("\n");
-    cards.push({ id, text, source, createdAt: now + i });
+    cards.push({ id, text, source, createdAt: now + i, sourceLineIndex: indexes[0] });
   });
 
   const known = new Set(req.recentCards.map((c) => c.id));
@@ -186,7 +201,8 @@ function toResponse(raw: z.infer<typeof GeminiAnalysis>, req: AnalyzeRequest): A
   const seen = new Set<string>();
   const validLinks = links.filter(({ from, to, type }) => {
     if (type === "cause" && causalPairs.has(JSON.stringify([to, from]))) return false;
-    const key = JSON.stringify([from, to]);
+    const endpoints = type === "contrast" ? [from, to].sort() : [from, to];
+    const key = JSON.stringify([type, ...endpoints]);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;

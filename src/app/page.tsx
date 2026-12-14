@@ -22,6 +22,15 @@ type FailedChunk = {
 };
 
 type FileAnalysis = { name: string; sentenceCount: number; failedIds: string[] };
+type BoardCard = Card & { lineIds: string[]; order: number };
+const REBUILD_INTERVAL_MS = 60_000;
+
+function associateCards(cards: Card[], lineIds: string[]): BoardCard[] {
+  return cards.map((card) => {
+    const sourceId = lineIds[card.sourceLineIndex ?? 0] ?? lineIds[0];
+    return { ...card, lineIds, order: sourceId ? Number(sourceId.slice("line-".length)) : Infinity };
+  });
+}
 
 /**
  * 3人の部品（音声・ボード・API）をつなぐページ
@@ -40,17 +49,24 @@ export default function Home() {
   const [fileStatus, setFileStatus] = useState<string | FileAnalysis | null>(null);
   const [fileBusy, setFileBusy] = useState(false);
   const [failedChunks, setFailedChunks] = useState<Record<string, FailedChunk>>({});
+  const [failedRebuild, setFailedRebuild] = useState<{ lineIds: string[]; message: string } | null>(null);
   const [tab, setTab] = useState<"transcript" | "relations">("transcript");
   const [geminiAvailable, setGeminiAvailable] = useState<boolean | null>(null);
   const [sensitivity, setSensitivity] = useState(0.5);
   const [micId, setMicId] = useState(""); // 空なら既定のマイク
   const [micStarting, setMicStarting] = useState(false);
   const micStartingRef = useRef(false);
-  const cardsRef = useRef<Card[]>([]);
+  const cardsRef = useRef<BoardCard[]>([]);
+  const rebuiltLinesRef = useRef(new Set<string>());
   const queueRef = useRef<Promise<unknown>>(Promise.resolve());
   const linesRef = useRef<TranscriptLine[]>([]);
   const lineSeqRef = useRef(0);
   const analysisScopeRef = useRef<AbortController | null>(null);
+
+  const updateCards = useCallback((next: BoardCard[]) => {
+    cardsRef.current = next.sort((a, b) => a.order - b.order);
+    setCards(cardsRef.current);
+  }, []);
 
   useEffect(() => {
     const scope = new AbortController();
@@ -86,8 +102,9 @@ export default function Home() {
     setPending((n) => n + 1);
     const job = queueRef.current.then(async () => {
       if (signal.aborted) return false;
-      setApiError(null);
       try {
+        if (lineIds.length && lineIds.every((lineId) => rebuiltLinesRef.current.has(lineId))) return true;
+        setApiError(null);
         const recentCards = cardsRef.current.slice(-15).map((c) => ({ id: c.id, text: c.text }));
         const ids = lineIds.slice(0, 30);
         const byId = new Map(linesRef.current.map((l) => [l.id, l]));
@@ -98,8 +115,7 @@ export default function Home() {
           recentCards,
         }, signal);
         if (signal.aborted) return false;
-        cardsRef.current = [...cardsRef.current, ...res.cards];
-        setCards(cardsRef.current);
+        updateCards([...cardsRef.current, ...associateCards(res.cards, lineIds)]);
         setLinks((prev) => [...prev, ...res.links]);
         if (res.corrections.length && lineTexts.length === ids.length) {
           const fixes = new Map(res.corrections.map((c) => [ids[c.index], c.text]));
@@ -127,7 +143,44 @@ export default function Home() {
     });
     queueRef.current = job;
     return job;
-  }, []);
+  }, [updateCards]);
+
+  const rebuild = useCallback((lineIds: string[]) => {
+    const signal = analysisScopeRef.current?.signal;
+    if (!lineIds.length || !signal || signal.aborted) return;
+    const selected = new Set(lineIds);
+    setPending((n) => n + 1);
+    queueRef.current = queueRef.current.then(async () => {
+      if (signal.aborted) return;
+      try {
+        const byId = new Map(linesRef.current.map((line) => [line.id, line.text]));
+        const lines = lineIds.map((id) => byId.get(id)!);
+        const retained = cardsRef.current.filter((card) => !card.lineIds.some((id) => selected.has(id)));
+        const retainedIds = new Set(retained.map((card) => card.id));
+        const res = await analyzeChunk({
+          mode: "rebuild",
+          lines,
+          recentCards: retained.slice(-5000).map(({ id, text }) => ({ id, text })),
+        }, signal);
+        if (signal.aborted) return;
+        updateCards([...retained, ...associateCards(res.cards, lineIds)]);
+        setLinks((previous) => [
+          ...previous.filter((link) => retainedIds.has(link.from) && retainedIds.has(link.to)),
+          ...res.links,
+        ]);
+        lineIds.forEach((id) => rebuiltLinesRef.current.add(id));
+        setFailedChunks((previous) => Object.fromEntries(
+          Object.entries(previous).filter(([, chunk]) => !chunk.lineIds.every((id) => selected.has(id))),
+        ));
+        setFailedRebuild((previous) => previous?.lineIds.every((id) => selected.has(id)) ? null : previous);
+      } catch (e) {
+        if (signal.aborted) return;
+        setFailedRebuild({ lineIds, message: e instanceof Error ? e.message : String(e) });
+      } finally {
+        if (!signal.aborted) setPending((n) => n - 1);
+      }
+    });
+  }, [updateCards]);
 
   const reviewSuggestion = (id: string, apply: boolean) => {
     linesRef.current = linesRef.current.map((line) => {
@@ -141,10 +194,21 @@ export default function Home() {
   /* ---------- マイク（ブラウザの音声認識） ---------- */
   // 文字起こし欄に出した文のidを、AIに送るまで順にためておく
   const micLineIdsRef = useRef<string[]>([]);
+  const sessionRef = useRef<{ lineIds: string[]; windowStart: number } | null>(null);
   const speech = useSpeech({
-    onLine: (text) => micLineIdsRef.current.push(...addLines("mic", [text])),
+    onLine: (text) => {
+      const ids = addLines("mic", [text]);
+      micLineIdsRef.current.push(...ids);
+      sessionRef.current?.lineIds.push(...ids);
+    },
     onChunk: (text, sentences) => void handleChunk(text, micLineIdsRef.current.splice(0, sentences.length)),
+    onFinish: () => {
+      const session = sessionRef.current;
+      sessionRef.current = null;
+      if (session) rebuild(session.lineIds);
+    },
   });
+  const { flush } = speech;
 
   /* ---------- マイクの音の処理（マイク選択・音量の持ち上げ・音量メーター） ---------- */
   const mic = useMicCapture({ sensitivity, deviceId: micId });
@@ -158,7 +222,10 @@ export default function Home() {
     setApiError(null);
     try {
       const track = await mic.start();
-      if (track && track.readyState === "live" && !speech.start(track)) stopMic();
+      if (track && track.readyState === "live") {
+        sessionRef.current = { lineIds: [], windowStart: 0 };
+        if (!speech.start(track)) stopMic();
+      }
     } finally {
       micStartingRef.current = false;
       setMicStarting(false);
@@ -170,6 +237,18 @@ export default function Home() {
     if (wasListening.current && !speech.listening) stopMic();
     wasListening.current = speech.listening;
   }, [speech.listening, stopMic]);
+
+  useEffect(() => {
+    if (!recording) return;
+    const timer = setInterval(() => {
+      const session = sessionRef.current;
+      if (!session) return;
+      flush();
+      rebuild(session.lineIds.slice(session.windowStart));
+      session.windowStart = session.lineIds.length;
+    }, REBUILD_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [recording, flush, rebuild]);
 
   /** 録音ファイルを文字起こしして、数文ずつAIに送る */
   const handleFile = useCallback(
@@ -222,7 +301,11 @@ export default function Home() {
   return (
     <main className="flex h-screen flex-col">
       <header className="flex flex-wrap items-center gap-3 border-b border-gray-200 px-4 py-3 dark:border-gray-700">
-        <h1 className="text-lg font-bold">聞きながら付箋マップ</h1>
+        <div className="flex basis-full flex-wrap items-center gap-x-3 gap-y-1">
+          <h1 className="text-lg font-bold">聞きながら付箋マップ</h1>
+          <span className="text-sm text-gray-500">話の切れ目で自動でAIに送信</span>
+          {pending > 0 && <span className="text-sm text-gray-500">AIが処理中…（残り{pending}）</span>}
+        </div>
         {recording ? (
           <button onClick={speech.stop} className="rounded bg-red-600 px-4 py-2 font-bold text-white">
             ■ 停止
@@ -273,24 +356,19 @@ export default function Home() {
             onSensitivity={setSensitivity}
           />
         )}
-        {recording && (
+        {recording && speech.status !== "audio" && (
           <span className="rounded bg-gray-100 px-2 py-1 text-xs text-gray-700">
             {
               {
                 idle: "停止中",
                 starting: "音声認識を起動中…",
                 started: "音声認識は起動済み・マイクの音を待っています",
-                audio: "マイクの音は届いています・話し声を待っています",
                 speech: "話し声を検出しました",
                 retrying: "通信エラーのため音声認識の再接続を待っています",
               }[speech.status]
             }
           </span>
         )}
-        <span className="text-sm text-gray-500">
-          話の切れ目で自動でAIに送信
-          {pending > 0 && ` ・ AIが処理中…（残り${pending}）`}
-        </span>
       </header>
 
       {!speech.supported && (
@@ -311,6 +389,19 @@ export default function Home() {
         )}
       </div>
       {error && <p className="bg-red-100 px-4 py-2 text-sm text-red-800">{error}</p>}
+      {failedRebuild && (
+        <div className="flex items-center gap-3 bg-amber-100 px-4 py-2 text-sm text-amber-900">
+          付箋の再構築に失敗しました。{failedRebuild.message}
+          <button
+            type="button"
+            className="rounded border px-2 py-1 disabled:opacity-50"
+            disabled={pending > 0}
+            onClick={() => rebuild(failedRebuild.lineIds)}
+          >
+            再試行
+          </button>
+        </div>
+      )}
 
       <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[1fr_340px]">
         <section className="min-h-[400px]">
@@ -392,9 +483,10 @@ export default function Home() {
               e.preventDefault();
               const t = draft.trim();
               if (!t) return;
-              const segments = splitAnalyzeLine(t).map((s) => s.trim()).filter(Boolean);
+              const segments = t.split(/(?<=[。！？!?])(?![。！？!?])/).flatMap(splitAnalyzeLine)
+                .map((s) => s.trim()).filter(Boolean);
               const ids = addLines("typed", segments);
-              segments.forEach((text, index) => void handleChunk(text, [ids[index]]));
+              rebuild(ids);
               setDraft("");
             }}
             className="flex gap-2 border-t border-gray-200 p-3 dark:border-gray-700"
@@ -426,7 +518,7 @@ function RelationList({ cards, links }: { cards: Card[]; links: Link[] }) {
         const to = text.get(l.to) ?? "？";
         const sentence = {
           cause: [from, "→ だから →", to],
-          example: [to, "の例：", from],
+          example: [from, "の例：", to],
           supplement: [to, "の補足：", from],
           contrast: [from, "⇔", to],
         }[l.type];

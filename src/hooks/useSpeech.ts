@@ -65,9 +65,10 @@ type Options = {
   chunkMs?: number; // 切れ目が来なくても、最長この時間で送る
   onChunk: (text: string, sentences: string[]) => void; // 区切った文（つなげたもの・文ごと）を受け取る
   onLine?: (text: string) => void; // 確定した文を1つずつ受け取る（画面の文字起こし欄用）
+  onFinish?: () => void;
 };
 
-export function useSpeech({ chunkMs = 30_000, onChunk, onLine }: Options) {
+export function useSpeech({ chunkMs = 30_000, onChunk, onLine, onFinish }: Options) {
   const supported = useSyncExternalStore(
     noopSubscribe,
     () => getRecognitionCtor() !== null,
@@ -91,10 +92,12 @@ export function useSpeech({ chunkMs = 30_000, onChunk, onLine }: Options) {
   const usesTrackRef = useRef<boolean | null>(null); // 処理した音を渡せたか（null=まだ試していない）
   const onChunkRef = useRef(onChunk);
   const onLineRef = useRef(onLine);
+  const onFinishRef = useRef(onFinish);
   useEffect(() => {
     onChunkRef.current = onChunk;
     onLineRef.current = onLine;
-  }, [onChunk, onLine]);
+    onFinishRef.current = onFinish;
+  }, [onChunk, onLine, onFinish]);
 
   /** たまっている文をすぐに送る */
   const flush = useCallback(() => {
@@ -143,6 +146,7 @@ export function useSpeech({ chunkMs = 30_000, onChunk, onLine }: Options) {
     setListening(false);
     setStatus("idle");
     flush();
+    onFinishRef.current?.();
   }, [flush]);
 
   /**

@@ -8,29 +8,35 @@ import type { AnalyzeRequest, AnalyzeResponse, Card, Link } from "./schema";
 export function mockAnalyze(req: AnalyzeRequest): AnalyzeResponse {
   const now = Date.now();
   const base = `card-${now}-${Math.random().toString(36).slice(2, 7)}`;
-  const sentences = req.lines ?? req.chunk.match(/[^。！？!?]+[。！？!?]?/g)?.map((s) => s.trim()).filter(Boolean) ?? [];
+  const rebuilding = req.mode === "rebuild";
+  const sentences = rebuilding
+    ? req.lines
+    : req.lines ?? req.chunk.match(/[^。！？!?]+[。！？!?]?/g)?.map((s) => s.trim()).filter(Boolean) ?? [];
 
-  const cards: Card[] = sentences.slice(0, 8).map((s, i) => ({
+  const cards: Card[] = (rebuilding ? sentences : sentences.slice(0, 8)).map((s, i) => ({
     id: `${base}-${i}`,
     text: s.length > 40 ? `${s.slice(0, 40)}…` : s,
     source: s,
     createdAt: now + i,
+    sourceLineIndex: i,
   }));
 
   const links: Link[] = [];
   let prev = req.recentCards.at(-1)?.id;
+  let general = prev;
   for (const card of cards) {
     const relation = guess(card.source);
     if (prev && relation) {
       const { type, newIsFrom } = relation;
       links.push({
         id: `link-${card.id}`,
-        from: newIsFrom ? card.id : prev,
+        from: type === "example" ? general ?? prev : newIsFrom ? card.id : prev,
         to: newIsFrom ? prev : card.id,
         type,
         status: "proposed",
       });
     }
+    if (relation?.type !== "example") general = card.id;
     prev = card.id;
   }
   return { cards, links, corrections: [] }; // ダミーでは聞き間違いの補正はしない
@@ -39,7 +45,7 @@ export function mockAnalyze(req: AnalyzeRequest): AnalyzeResponse {
 function guess(text: string): { type: Link["type"]; newIsFrom: boolean } | null {
   if (/^(なぜなら|というのも)/.test(text)) return { type: "cause", newIsFrom: true };
   if (/^(その結果|だから(?!といって)|そのため|したがって|なので)/.test(text)) return { type: "cause", newIsFrom: false };
-  if (/^(例えば|たとえば|具体的には)/.test(text)) return { type: "example", newIsFrom: true };
+  if (/^(例えば|たとえば|具体的には)/.test(text)) return { type: "example", newIsFrom: false };
   if (/^(しかし|一方で|でも[、,\s]|逆に[、,\s]|ただし)/.test(text)) return { type: "contrast", newIsFrom: true };
   if (/^(補足すると|付け加えると|なお[、,\s])/.test(text)) return { type: "supplement", newIsFrom: true };
   return null;
