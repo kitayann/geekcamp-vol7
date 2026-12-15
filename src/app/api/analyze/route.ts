@@ -1,8 +1,9 @@
-import { AnalyzeRequest, AnalyzeResponse } from "@/lib/schema";
-import { mockAnalyze } from "@/lib/mockAnalyze";
-import { analyzeWithGemini, geminiErrorMessage, getGemini } from "@/lib/gemini";
+import { AnalyzeRequest, AnalyzeResponse, ReviewLinksRequest } from "@/lib/schema";
+import { mockAnalyze, mockReviewLinks } from "@/lib/mockAnalyze";
+import { analyzeWithGemini, geminiErrorMessage, getGemini, resolveReviewedLinks, reviewLinksWithGemini } from "@/lib/gemini";
 
 export const maxDuration = 60;
+const RequestBody = AnalyzeRequest.or(ReviewLinksRequest);
 
 /**
  * POST /api/analyze
@@ -20,7 +21,7 @@ export async function POST(request: Request) {
     return Response.json({ error: "JSONの形式が正しくありません" }, { status: 400 });
   }
 
-  const parsed = AnalyzeRequest.safeParse(body);
+  const parsed = RequestBody.safeParse(body);
   if (!parsed.success) {
     return Response.json(
       { error: "リクエストの形式が正しくありません", issues: parsed.error.issues },
@@ -29,15 +30,17 @@ export async function POST(request: Request) {
   }
 
   const ai = getGemini();
-  if (!ai) {
-    return Response.json(AnalyzeResponse.parse(mockAnalyze(parsed.data)), {
-      headers: { "x-analyzer": "mock" },
-    });
-  }
-
   try {
-    const result = await analyzeWithGemini(ai, parsed.data);
-    return Response.json(AnalyzeResponse.parse(result), { headers: { "x-analyzer": "gemini" } });
+    const input = parsed.data;
+    const headers = { "x-analyzer": ai ? "gemini" : "mock" };
+    if (input.mode === "review-links") {
+      const links = ai
+        ? await reviewLinksWithGemini(ai, input)
+        : resolveReviewedLinks(input, mockReviewLinks(input));
+      return Response.json(AnalyzeResponse.parse({ cards: [], links }), { headers });
+    }
+    const result = ai ? await analyzeWithGemini(ai, input) : mockAnalyze(input);
+    return Response.json(AnalyzeResponse.parse(result), { headers });
   } catch (e) {
     console.error("[analyze] Geminiの処理に失敗", e);
     return Response.json({ error: geminiErrorMessage(e, "AIの処理に失敗しました") }, { status: 502 });

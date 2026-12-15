@@ -27,6 +27,7 @@ export const RELATION_COLORS: Record<RelationType, string> = {
 /** 付箋 */
 export const Card = z.object({
   id: z.string(),
+  sourceLineIndex: z.number().int().nonnegative().optional(),
   text: z.string().min(1), // AIが要約した内容（付箋に表示する文）
   source: z.string(), // 元の文字起こし
   createdAt: z.number(), // 作られた時刻（ミリ秒）
@@ -45,11 +46,31 @@ export type Link = z.infer<typeof Link>;
 
 /** POST /api/analyze に送るもの */
 export const MAX_ANALYZE_LINE_LENGTH = 1000;
-export const AnalyzeRequest = z.object({
+export const MAX_CARD_TEXT_LENGTH = 1000;
+export const ReviewLinksRequest = z.object({
+  mode: z.literal("review-links"),
+  card: Card.pick({ id: true, text: true }).extend({ text: z.string().trim().min(1).max(MAX_CARD_TEXT_LENGTH) }),
+  previousText: z.string().min(1),
+  neighbors: z.array(Card.pick({ id: true, text: true })).max(5000),
+  links: z.array(Link).max(10_000),
+});
+export type ReviewLinksRequest = z.infer<typeof ReviewLinksRequest>;
+const ChunkRequest = z.object({
+  mode: z.literal("chunk").optional(),
   chunk: z.string().min(1).max(5000), // 区切った文字起こし
   lines: z.array(z.string().min(1).max(MAX_ANALYZE_LINE_LENGTH)).max(30).optional(), // chunk を文ごとに分けたもの（聞き間違いの補正に使う）
   recentCards: z.array(Card.pick({ id: true, text: true })).max(20), // 関係を判断するための既存の付箋
 });
+export const AnalyzeRequest = z.union([
+  ChunkRequest,
+  z.object({
+    mode: z.literal("rebuild"),
+    lines: z.array(z.string().min(1).max(MAX_ANALYZE_LINE_LENGTH)).min(1).max(5000)
+      .refine((lines) => lines.reduce((length, line) => length + line.length, 0) <= 250_000),
+    recentCards: z.array(Card.pick({ id: true, text: true })).max(5000),
+    manuallyHandled: z.array(Card.pick({ text: true, source: true })).max(5000).optional(),
+  }),
+]);
 export type AnalyzeRequest = z.infer<typeof AnalyzeRequest>;
 
 /** 聞き間違いの補正（lines の index 番目の文を text に直す） */

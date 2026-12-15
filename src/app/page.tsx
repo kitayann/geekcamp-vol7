@@ -5,7 +5,7 @@ import { Board } from "@/components/board/Board";
 import { useMicCapture } from "@/hooks/useMicCapture";
 import { useSpeech } from "@/hooks/useSpeech";
 import { analyzeChunk, groupSentences, splitAnalyzeLine, transcribeFile, withPeriod } from "@/lib/api";
-import { MAX_AUDIO_BYTES, RELATION_COLORS, RELATION_LABELS, type Card, type Link } from "@/lib/schema";
+import { MAX_AUDIO_BYTES, MAX_CARD_TEXT_LENGTH, RELATION_COLORS, RELATION_LABELS, type Card, type Link } from "@/lib/schema";
 
 type TranscriptLine = {
   id: string;
@@ -22,6 +22,16 @@ type FailedChunk = {
 };
 
 type FileAnalysis = { name: string; sentenceCount: number; failedIds: string[] };
+type BoardCard = Card & { lineIds: string[]; order: number };
+type CardAction = { card: Card; kind: "edit" | "delete"; busy?: boolean; error?: string };
+const REBUILD_INTERVAL_MS = 60_000;
+
+function associateCards(cards: Card[], lineIds: string[]): BoardCard[] {
+  return cards.map((card) => {
+    const sourceId = lineIds[card.sourceLineIndex ?? 0] ?? lineIds[0];
+    return { ...card, lineIds, order: sourceId ? Number(sourceId.slice("line-".length)) : Infinity };
+  });
+}
 
 /**
  * 3人の部品（音声・ボード・API）をつなぐページ
@@ -33,6 +43,7 @@ type FileAnalysis = { name: string; sentenceCount: number; failedIds: string[] }
 export default function Home() {
   const [cards, setCards] = useState<Card[]>([]);
   const [links, setLinks] = useState<Link[]>([]);
+  const [cardAction, setCardAction] = useState<CardAction | null>(null);
   const [pending, setPending] = useState(0);
   const [apiError, setApiError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -40,17 +51,43 @@ export default function Home() {
   const [fileStatus, setFileStatus] = useState<string | FileAnalysis | null>(null);
   const [fileBusy, setFileBusy] = useState(false);
   const [failedChunks, setFailedChunks] = useState<Record<string, FailedChunk>>({});
+  const [failedRebuild, setFailedRebuild] = useState<{ lineIds: string[]; message: string } | null>(null);
   const [tab, setTab] = useState<"transcript" | "relations">("transcript");
+  const [copyStatus, setCopyStatus] = useState("");
   const [geminiAvailable, setGeminiAvailable] = useState<boolean | null>(null);
   const [sensitivity, setSensitivity] = useState(0.5);
   const [micId, setMicId] = useState(""); // 空なら既定のマイク
   const [micStarting, setMicStarting] = useState(false);
   const micStartingRef = useRef(false);
-  const cardsRef = useRef<Card[]>([]);
+  const cardsRef = useRef<BoardCard[]>([]);
+  const linksRef = useRef<Link[]>([]);
+  const manualCardsRef = useRef(new Map<string, BoardCard>());
+  const cardActionPending = useRef(false);
+  const rebuiltLinesRef = useRef(new Set<string>());
   const queueRef = useRef<Promise<unknown>>(Promise.resolve());
   const linesRef = useRef<TranscriptLine[]>([]);
   const lineSeqRef = useRef(0);
   const analysisScopeRef = useRef<AbortController | null>(null);
+
+  const updateCards = useCallback((next: BoardCard[]) => {
+    cardsRef.current = next.sort((a, b) => a.order - b.order);
+    setCards(cardsRef.current);
+  }, []);
+  const updateLinks = useCallback((next: Link[]) => {
+    linksRef.current = next;
+    setLinks(next);
+  }, []);
+
+  const copyTranscript = async () => {
+    const text = linesRef.current.map((line) => line.text).join("\n");
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyStatus("全文をコピーしました");
+    } catch {
+      setCopyStatus("コピーできませんでした");
+    }
+  };
 
   useEffect(() => {
     const scope = new AbortController();
@@ -86,8 +123,9 @@ export default function Home() {
     setPending((n) => n + 1);
     const job = queueRef.current.then(async () => {
       if (signal.aborted) return false;
-      setApiError(null);
       try {
+        if (lineIds.length && lineIds.every((lineId) => rebuiltLinesRef.current.has(lineId))) return true;
+        setApiError(null);
         const recentCards = cardsRef.current.slice(-15).map((c) => ({ id: c.id, text: c.text }));
         const ids = lineIds.slice(0, 30);
         const byId = new Map(linesRef.current.map((l) => [l.id, l]));
@@ -98,9 +136,8 @@ export default function Home() {
           recentCards,
         }, signal);
         if (signal.aborted) return false;
-        cardsRef.current = [...cardsRef.current, ...res.cards];
-        setCards(cardsRef.current);
-        setLinks((prev) => [...prev, ...res.links]);
+        updateCards([...cardsRef.current, ...associateCards(res.cards, lineIds)]);
+        updateLinks([...linksRef.current, ...res.links]);
         if (res.corrections.length && lineTexts.length === ids.length) {
           const fixes = new Map(res.corrections.map((c) => [ids[c.index], c.text]));
           linesRef.current = linesRef.current.map((l) =>
@@ -127,7 +164,100 @@ export default function Home() {
     });
     queueRef.current = job;
     return job;
+  }, [updateCards, updateLinks]);
+
+  const rebuild = useCallback((lineIds: string[]) => {
+    const signal = analysisScopeRef.current?.signal;
+    if (!lineIds.length || !signal || signal.aborted) return;
+    const selected = new Set(lineIds);
+    setPending((n) => n + 1);
+    queueRef.current = queueRef.current.then(async () => {
+      if (signal.aborted) return;
+      try {
+        const byId = new Map(linesRef.current.map((line) => [line.id, line.text]));
+        const lines = lineIds.map((id) => byId.get(id)!);
+        const manual = manualCardsRef.current;
+        const handled = [...manual.values()].filter((card) => card.lineIds.some((id) => selected.has(id)));
+        const retained = cardsRef.current.filter((card) => manual.has(card.id) || !card.lineIds.some((id) => selected.has(id)));
+        const retainedIds = new Set(retained.map((card) => card.id));
+        const res = await analyzeChunk({
+          mode: "rebuild",
+          lines,
+          recentCards: retained.slice(-5000).map(({ id, text }) => ({ id, text })),
+          manuallyHandled: handled.map(({ text, source }) => ({ text, source })),
+        }, signal);
+        if (signal.aborted) return;
+        const generated = associateCards(res.cards, lineIds).filter((card) =>
+          !handled.some((prior) => prior.text === card.text && (prior.order === card.order || prior.source === card.source)),
+        );
+        updateCards([...retained, ...generated]);
+        const liveIds = new Set([...retainedIds, ...generated.map(({ id }) => id)]);
+        updateLinks([
+          ...linksRef.current.filter((link) => retainedIds.has(link.from) && retainedIds.has(link.to)),
+          ...res.links.filter((link) => liveIds.has(link.from) && liveIds.has(link.to)),
+        ]);
+        lineIds.forEach((id) => rebuiltLinesRef.current.add(id));
+        setFailedChunks((previous) => Object.fromEntries(
+          Object.entries(previous).filter(([, chunk]) => !chunk.lineIds.every((id) => selected.has(id))),
+        ));
+        setFailedRebuild((previous) => previous?.lineIds.every((id) => selected.has(id)) ? null : previous);
+      } catch (e) {
+        if (signal.aborted) return;
+        setFailedRebuild({ lineIds, message: e instanceof Error ? e.message : String(e) });
+      } finally {
+        if (!signal.aborted) setPending((n) => n - 1);
+      }
+    });
+  }, [updateCards, updateLinks]);
+
+  const openCardAction = useCallback((id: string, kind: CardAction["kind"]) => {
+    const card = cardsRef.current.find((item) => item.id === id);
+    if (card) setCardAction({ card, kind });
   }, []);
+
+  const applyCardAction = (action: CardAction, text: string) => {
+    const signal = analysisScopeRef.current?.signal;
+    if (!signal || signal.aborted || cardActionPending.current) return;
+    cardActionPending.current = true;
+    setCardAction({ ...action, busy: true, error: undefined });
+    setPending((n) => n + 1);
+    queueRef.current = queueRef.current.then(async () => {
+      if (signal.aborted) return;
+      try {
+        const id = action.card.id;
+        const card = cardsRef.current.find((item) => item.id === id);
+        if (!card) throw new Error("再構築で付箋が入れ替わりました。ボードから選び直してください。");
+        if (action.kind === "edit" && (!text || text.length > MAX_CARD_TEXT_LENGTH)) {
+          throw new Error(`付箋の内容を1〜${MAX_CARD_TEXT_LENGTH}文字で入力してください。`);
+        }
+        if (action.kind === "edit" && text === card.text) {
+          setCardAction(null);
+          return;
+        }
+        const incident = linksRef.current.filter((link) => link.from === id || link.to === id);
+        const neighborIds = new Set(incident.map((link) => link.from === id ? link.to : link.from));
+        const neighbors = cardsRef.current.filter((item) => neighborIds.has(item.id))
+          .map(({ id, text }) => ({ id, text }));
+        const updated = action.kind === "edit" && neighbors.length
+          ? (await analyzeChunk({ mode: "review-links", card: { id, text }, previousText: card.text, neighbors, links: incident }, signal)).links
+          : [];
+        if (signal.aborted) return;
+        if (!manualCardsRef.current.has(id)) manualCardsRef.current.set(id, card);
+        updateCards(action.kind === "delete"
+          ? cardsRef.current.filter((item) => item.id !== id)
+          : cardsRef.current.map((item) => item.id === id ? { ...item, text } : item));
+        updateLinks([...linksRef.current.filter((link) => link.from !== id && link.to !== id), ...updated]);
+        setCardAction(null);
+      } catch (e) {
+        if (!signal.aborted) {
+          setCardAction({ ...action, busy: false, error: e instanceof Error ? e.message : String(e) });
+        }
+      } finally {
+        cardActionPending.current = false;
+        if (!signal.aborted) setPending((n) => n - 1);
+      }
+    });
+  };
 
   const reviewSuggestion = (id: string, apply: boolean) => {
     linesRef.current = linesRef.current.map((line) => {
@@ -141,10 +271,21 @@ export default function Home() {
   /* ---------- マイク（ブラウザの音声認識） ---------- */
   // 文字起こし欄に出した文のidを、AIに送るまで順にためておく
   const micLineIdsRef = useRef<string[]>([]);
+  const sessionRef = useRef<{ lineIds: string[]; windowStart: number } | null>(null);
   const speech = useSpeech({
-    onLine: (text) => micLineIdsRef.current.push(...addLines("mic", [text])),
+    onLine: (text) => {
+      const ids = addLines("mic", [text]);
+      micLineIdsRef.current.push(...ids);
+      sessionRef.current?.lineIds.push(...ids);
+    },
     onChunk: (text, sentences) => void handleChunk(text, micLineIdsRef.current.splice(0, sentences.length)),
+    onFinish: () => {
+      const session = sessionRef.current;
+      sessionRef.current = null;
+      if (session) rebuild(session.lineIds);
+    },
   });
+  const { flush } = speech;
 
   /* ---------- マイクの音の処理（マイク選択・音量の持ち上げ・音量メーター） ---------- */
   const mic = useMicCapture({ sensitivity, deviceId: micId });
@@ -158,7 +299,10 @@ export default function Home() {
     setApiError(null);
     try {
       const track = await mic.start();
-      if (track && track.readyState === "live" && !speech.start(track)) stopMic();
+      if (track && track.readyState === "live") {
+        sessionRef.current = { lineIds: [], windowStart: 0 };
+        if (!speech.start(track)) stopMic();
+      }
     } finally {
       micStartingRef.current = false;
       setMicStarting(false);
@@ -170,6 +314,18 @@ export default function Home() {
     if (wasListening.current && !speech.listening) stopMic();
     wasListening.current = speech.listening;
   }, [speech.listening, stopMic]);
+
+  useEffect(() => {
+    if (!recording) return;
+    const timer = setInterval(() => {
+      const session = sessionRef.current;
+      if (!session) return;
+      flush();
+      rebuild(session.lineIds.slice(session.windowStart));
+      session.windowStart = session.lineIds.length;
+    }, REBUILD_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [recording, flush, rebuild]);
 
   /** 録音ファイルを文字起こしして、数文ずつAIに送る */
   const handleFile = useCallback(
@@ -222,7 +378,11 @@ export default function Home() {
   return (
     <main className="flex h-screen flex-col">
       <header className="flex flex-wrap items-center gap-3 border-b border-gray-200 px-4 py-3 dark:border-gray-700">
-        <h1 className="text-lg font-bold">聞きながら付箋マップ</h1>
+        <div className="flex basis-full flex-wrap items-center gap-x-3 gap-y-1">
+          <h1 className="text-lg font-bold">聞きながら付箋マップ</h1>
+          <span className="text-sm text-gray-500">話の切れ目で自動でAIに送信</span>
+          {pending > 0 && <span className="text-sm text-gray-500">AIが処理中…（残り{pending}）</span>}
+        </div>
         {recording ? (
           <button onClick={speech.stop} className="rounded bg-red-600 px-4 py-2 font-bold text-white">
             ■ 停止
@@ -273,24 +433,19 @@ export default function Home() {
             onSensitivity={setSensitivity}
           />
         )}
-        {recording && (
+        {recording && speech.status !== "audio" && (
           <span className="rounded bg-gray-100 px-2 py-1 text-xs text-gray-700">
             {
               {
                 idle: "停止中",
                 starting: "音声認識を起動中…",
                 started: "音声認識は起動済み・マイクの音を待っています",
-                audio: "マイクの音は届いています・話し声を待っています",
                 speech: "話し声を検出しました",
                 retrying: "通信エラーのため音声認識の再接続を待っています",
               }[speech.status]
             }
           </span>
         )}
-        <span className="text-sm text-gray-500">
-          話の切れ目で自動でAIに送信
-          {pending > 0 && ` ・ AIが処理中…（残り${pending}）`}
-        </span>
       </header>
 
       {!speech.supported && (
@@ -311,33 +466,61 @@ export default function Home() {
         )}
       </div>
       {error && <p className="bg-red-100 px-4 py-2 text-sm text-red-800">{error}</p>}
+      {failedRebuild && (
+        <div className="flex items-center gap-3 bg-amber-100 px-4 py-2 text-sm text-amber-900">
+          付箋の再構築に失敗しました。{failedRebuild.message}
+          <button
+            type="button"
+            className="rounded border px-2 py-1 disabled:opacity-50"
+            disabled={pending > 0}
+            onClick={() => rebuild(failedRebuild.lineIds)}
+          >
+            再試行
+          </button>
+        </div>
+      )}
 
       <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[1fr_340px]">
         <section className="min-h-[400px]">
-          <Board cards={cards} links={links} />
+          <Board cards={cards} links={links} onManageCard={openCardAction} />
         </section>
 
         <aside className="flex min-h-0 flex-col border-l border-gray-200 dark:border-gray-700">
-          <div className="flex gap-1 px-3 pt-3" role="tablist">
-            {(
-              [
-                ["transcript", `文字起こし（${lines.length}）`],
-                ["relations", `関係（${links.length}）`],
-              ] as const
-            ).map(([key, label]) => (
+          <div className="flex flex-wrap items-end justify-between gap-1 px-3 pt-3">
+            <div className="flex gap-1" role="tablist">
+              {(
+                [
+                  ["transcript", `文字起こし（${lines.length}）`],
+                  ["relations", `関係（${links.length}）`],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  role="tab"
+                  aria-selected={tab === key}
+                  onClick={() => setTab(key)}
+                  className={`rounded-t px-3 py-1 text-sm font-bold ${
+                    tab === key ? "bg-gray-200 dark:bg-gray-700" : "text-gray-500"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {tab === "transcript" && (
               <button
-                key={key}
-                role="tab"
-                aria-selected={tab === key}
-                onClick={() => setTab(key)}
-                className={`rounded-t px-3 py-1 text-sm font-bold ${
-                  tab === key ? "bg-gray-200 dark:bg-gray-700" : "text-gray-500"
-                }`}
+                type="button"
+                disabled={!lines.length}
+                onClick={() => void copyTranscript()}
+                className="mb-1 rounded border border-gray-300 px-2 py-1 text-xs dark:border-gray-600 disabled:opacity-50"
               >
-                {label}
+                全文コピー
               </button>
-            ))}
+            )}
           </div>
+          <p role="status" className={copyStatus && tab === "transcript" ? "px-3 pb-1 text-xs text-gray-500" : "sr-only"}>
+            {tab === "transcript" ? copyStatus : ""}
+          </p>
 
           {tab === "transcript" ? (
             <ol className="flex-1 overflow-auto border-t border-gray-200 px-4 py-2 text-sm dark:border-gray-700">
@@ -392,9 +575,10 @@ export default function Home() {
               e.preventDefault();
               const t = draft.trim();
               if (!t) return;
-              const segments = splitAnalyzeLine(t).map((s) => s.trim()).filter(Boolean);
+              const segments = t.split(/(?<=[。！？!?])(?![。！？!?])/).flatMap(splitAnalyzeLine)
+                .map((s) => s.trim()).filter(Boolean);
               const ids = addLines("typed", segments);
-              segments.forEach((text, index) => void handleChunk(text, [ids[index]]));
+              rebuild(ids);
               setDraft("");
             }}
             className="flex gap-2 border-t border-gray-200 p-3 dark:border-gray-700"
@@ -409,7 +593,64 @@ export default function Home() {
           </form>
         </aside>
       </div>
+      {cardAction && (
+        <CardActionDialog
+          key={cardAction.card.id}
+          action={cardAction}
+          onCancel={() => setCardAction(null)}
+          onSubmit={(text) => applyCardAction(cardAction, text)}
+        />
+      )}
     </main>
+  );
+}
+
+function CardActionDialog({
+  action, onCancel, onSubmit,
+}: {
+  action: CardAction;
+  onCancel: () => void;
+  onSubmit: (text: string) => void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const editing = action.kind === "edit";
+  useEffect(() => {
+    const dialog = ref.current;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, []);
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby="card-action-title"
+      onCancel={(e) => { e.preventDefault(); if (!action.busy) onCancel(); }}
+      className="m-auto w-11/12 max-w-md rounded-lg border border-gray-300 bg-white p-5 text-gray-900 shadow-xl backdrop:bg-black/40 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
+    >
+      <form onSubmit={(e) => {
+        e.preventDefault();
+        onSubmit(String(new FormData(e.currentTarget).get("text") ?? "").trim());
+      }} className="space-y-4">
+        <h2 id="card-action-title" className="font-bold">{editing ? "付箋を編集" : "付箋を削除"}</h2>
+        {editing ? (
+          <textarea
+            name="text" aria-label="付箋の内容" defaultValue={action.card.text}
+            required maxLength={MAX_CARD_TEXT_LENGTH} rows={4} readOnly={action.busy}
+            className="w-full rounded border border-gray-400 p-2"
+          />
+        ) : (
+          <p className="wrap-anywhere text-sm">「{action.card.text}」と、つながっている矢印を削除します。</p>
+        )}
+        {action.error && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{action.error}</p>}
+        <div className="flex justify-end gap-2">
+          <button type="button" onClick={onCancel} disabled={action.busy} className="rounded border px-3 py-1.5 disabled:opacity-50">
+            キャンセル
+          </button>
+          <button type="submit" disabled={action.busy} className={`rounded px-3 py-1.5 text-white disabled:opacity-50 ${editing ? "bg-blue-700" : "bg-red-700"}`}>
+            {action.busy ? "処理中…" : editing ? "保存" : "削除"}
+          </button>
+        </div>
+      </form>
+    </dialog>
   );
 }
 
@@ -426,7 +667,7 @@ function RelationList({ cards, links }: { cards: Card[]; links: Link[] }) {
         const to = text.get(l.to) ?? "？";
         const sentence = {
           cause: [from, "→ だから →", to],
-          example: [to, "の例：", from],
+          example: [from, "の例：", to],
           supplement: [to, "の補足：", from],
           contrast: [from, "⇔", to],
         }[l.type];
