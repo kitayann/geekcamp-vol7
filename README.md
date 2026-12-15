@@ -79,7 +79,7 @@ APIキーは**メンバー間で共有しません**。使う人がそれぞれ�
 | type | 表示 | 意味 |
 |---|---|---|
 | `cause` | 因果 | from が原因、to が結果（原因が上、結果が下に並ぶ） |
-| `example` | 具体例 | from が to の具体例 |
+| `example` | 具体例 | to が from の具体例 |
 | `supplement` | 補足 | from が to を補足 |
 | `contrast` | 対比 | from と to が対比・反対の関係 |
 
