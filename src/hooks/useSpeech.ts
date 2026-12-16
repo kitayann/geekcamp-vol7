@@ -49,6 +49,8 @@ const noopSubscribe = () => () => {};
 
 const PAUSE_MS = 2500; // これだけ新しい文が来なければ「話の切れ目」として送る
 const MAX_SENTENCES = 4; // これだけ文がたまったら、間を待たずに送る
+const MIN_SENTENCE_CHARS = 5; // これ以下の短い切れ端（つなぎ言葉など）は、次の文とまとめる
+const END_MARK = /[。！？!?]$/;
 const NETWORK_RETRY_DELAYS = [1000, 2000, 4000];
 
 function detachRecognition(rec: Recognition) {
@@ -115,15 +117,29 @@ export function useSpeech({ chunkMs = 30_000, onChunk, onLine, onFinish }: Optio
     pauseTimerRef.current = bufferRef.current && !speakingRef.current ? setTimeout(flush, PAUSE_MS) : null;
   }, [flush]);
 
-  /** 認識結果に含まれる語間の空白と句読点を保ったまま送信する */
+  /**
+   * 確定した文を記録して、送る分にためる
+   * Chromeは句読点を付けず、話の間を空白にして返すので、空白と句読点で文に分ける
+   */
   const commit = useCallback((t: string) => {
-    for (const piece of t.split(/(?<=[。！？!?])(?![。！？!?])/).flatMap(splitAnalyzeLine)) {
-      const text = piece.trim();
-      if (!text) {
-        if (bufferRef.current && !/\s$/.test(bufferRef.current)) bufferRef.current += " ";
+    const pieces = t
+      .split(/[\s　]+|(?<=[。！？!?])(?![。！？!?])/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+    // 「その結果」「また」のような短い切れ端は、次の文の頭につなげる
+    const sentences: string[] = [];
+    let head = "";
+    for (const piece of pieces) {
+      if (piece.length <= MIN_SENTENCE_CHARS && !END_MARK.test(piece)) {
+        head += `${piece}、`;
         continue;
       }
-      bufferRef.current += piece;
+      sentences.push(head + piece);
+      head = "";
+    }
+    if (head) sentences.push(head.replace(/、$/, ""));
+    for (const text of sentences.flatMap(splitAnalyzeLine)) {
+      bufferRef.current += END_MARK.test(text) ? text : `${text}。`;
       bufferLinesRef.current.push(text);
       setLines((prev) => [...prev, text]);
       onLineRef.current?.(text);

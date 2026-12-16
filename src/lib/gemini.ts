@@ -222,8 +222,10 @@ function toResponse(raw: z.infer<typeof GeminiAnalysis>, req: AnalyzeRequest): A
   raw.cards.forEach((c, i) => {
     const text = c.text.trim();
     if (!text || idMap.has(c.id)) return;
-    const indexes = [...new Set(c.sourceLineIndexes)].sort((a, b) => a - b);
-    if (!indexes.length || indexes.some((index) => index < 0 || index >= lines.length)) return;
+    // 番号が範囲外でも付箋ごと捨てず、正しい番号だけ残す（全部だめなら最後の文に結びつける）
+    const valid = [...new Set(c.sourceLineIndexes)].filter((index) => index >= 0 && index < lines.length);
+    const indexes = valid.length ? valid.sort((a, b) => a - b) : [Math.max(0, lines.length - 1)];
+    if (!lines.length) return;
     const id = `${base}-${i}`;
     idMap.set(c.id, id);
     const source = indexes.map((index) => lines[index]).join("\n");
