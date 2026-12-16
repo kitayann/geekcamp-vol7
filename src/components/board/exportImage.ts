@@ -60,14 +60,22 @@ export async function saveBoardImage(board: HTMLElement) {
   const notes = cards.map((card) => {
     const text = card.querySelector<HTMLElement>("[data-image-card-text]")!;
     const textStyle = getComputedStyle(text);
-    const style = getComputedStyle(card);
+    const tape = card.querySelector<HTMLElement>("[data-image-tape]");
     return {
-      rect: toBoard(card.getBoundingClientRect()),
+      // 傾きを除いた位置と大きさ（傾きは画像では省く）
+      rect: (() => {
+        const box = toBoard(card.getBoundingClientRect());
+        const width = card.offsetWidth;
+        const height = card.offsetHeight;
+        return { x: box.x + (box.width - width) / 2, y: box.y + (box.height - height) / 2, width, height };
+      })(),
       lines: readTextLines(text, toBoard),
       font: `${textStyle.fontWeight} ${textStyle.fontSize} ${textStyle.fontFamily}`,
       color: textStyle.color,
-      background: style.backgroundColor,
-      border: style.borderTopColor,
+      paper: card.dataset.paper ?? "#ffe79a",
+      curl: card.dataset.curl ?? "#f3cf63",
+      curlSize: Number(card.dataset.curlSize ?? 22),
+      tape: tape ? { color: card.dataset.tape ?? "#f4b740", rect: toBoard(tape.getBoundingClientRect()) } : null,
     };
   });
   const edges = Array.from(viewport.querySelectorAll<SVGGElement>("[data-image-edge]")).flatMap((group) => {
@@ -145,15 +153,40 @@ export async function saveBoardImage(board: HTMLElement) {
   }
 
   context.textAlign = "left";
-  context.lineWidth = 1;
   for (const note of notes) {
     const { x, y, width, height } = note.rect;
+    const curl = note.curlSize;
+    // 紙（右下を切り落とす）
+    context.save();
+    context.shadowColor = "rgba(60, 40, 0, 0.18)";
+    context.shadowBlur = 8;
+    context.shadowOffsetY = 3;
     context.beginPath();
-    context.roundRect(x, y, width, height, 4);
-    context.fillStyle = note.background;
+    context.moveTo(x, y);
+    context.lineTo(x + width, y);
+    context.lineTo(x + width, y + height - curl);
+    context.lineTo(x + width - curl, y + height);
+    context.lineTo(x, y + height);
+    context.closePath();
+    context.fillStyle = note.paper;
     context.fill();
-    context.strokeStyle = note.border;
-    context.stroke();
+    context.restore();
+    // めくれた角
+    context.beginPath();
+    context.moveTo(x + width - curl, y + height - curl);
+    context.lineTo(x + width, y + height - curl);
+    context.lineTo(x + width - curl, y + height);
+    context.closePath();
+    context.fillStyle = note.curl;
+    context.fill();
+    // テープ
+    if (note.tape) {
+      const { rect } = note.tape;
+      context.globalAlpha = 0.9;
+      context.fillStyle = note.tape.color;
+      context.fillRect(rect.x + 2, rect.y + 2, rect.width - 4, rect.height - 4);
+      context.globalAlpha = 1;
+    }
     context.fillStyle = note.color;
     context.font = note.font;
     for (const line of note.lines) context.fillText(line.text, line.x, line.y);
