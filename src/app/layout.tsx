@@ -13,7 +13,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "聞きながら付箋マップ",
+  title: "Nodify",
   description: "話を聞きながら、内容を付箋と矢印で見える化するアプリ",
 };
 

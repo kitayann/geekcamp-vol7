@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Board } from "@/components/board/Board";
 import { useMicCapture } from "@/hooks/useMicCapture";
@@ -379,7 +380,16 @@ export default function Home() {
     <main className="flex h-screen flex-col">
       <header className="flex flex-wrap items-center gap-3 border-b border-gray-200 px-4 py-3 dark:border-gray-700">
         <div className="flex basis-full flex-wrap items-center gap-x-3 gap-y-1">
-          <h1 className="text-lg font-bold">聞きながら付箋マップ</h1>
+          <h1 className="relative h-[42px] w-[116px] shrink-0 overflow-hidden rounded">
+            <Image
+              src="/nodify-logo.png"
+              alt="Nodify"
+              width={150}
+              height={50}
+              loading="eager"
+              className="absolute -top-[5px] -left-[17px] max-w-none"
+            />
+          </h1>
           <span className="text-sm text-gray-500">話の切れ目で自動でAIに送信</span>
           {pending > 0 && <span className="text-sm text-gray-500">AIが処理中…（残り{pending}）</span>}
         </div>
