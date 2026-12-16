@@ -10,11 +10,16 @@ import {
   Panel,
   Position,
   ReactFlow,
+  getSmoothStepPath,
+  useConnection,
   useUpdateNodeInternals,
+  type Connection,
   type Edge,
   type EdgeProps,
   type Node,
   type NodeProps,
+  type OnNodesChange,
+  type XYPosition,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { RELATION_COLORS, RELATION_LABELS, RelationType, type Card, type Link } from "@/lib/schema";
@@ -32,7 +37,7 @@ type Port = { id: string; side: Position; offset: number; type: "source" | "targ
 type ManageCard = (id: string, kind: "edit" | "delete") => void;
 type CardNode = Node<{ text: string; source: string; ports: Port[]; onManageCard: ManageCard }, "card">;
 type RelationEdge = Edge<{
-  route: "horizontal" | "vertical" | "diagonal";
+  route: "horizontal" | "vertical" | "diagonal" | "free";
   bend?: { startY: number; endY: number; gutter?: number };
 }, "relation">;
 
@@ -153,7 +158,10 @@ function packRows(rows: Card[][], links: Link[], columns: number) {
   return [...packed, ...band];
 }
 
-function buildGraph(cards: Card[], links: Link[], columns: number, onManageCard: ManageCard) {
+/** 手で動かした付箋の位置（付箋ID → 位置）。動かした付箋につながる矢印は、位置関係から向きを決めて引く */
+type ManualPositions = Record<string, XYPosition>;
+
+function buildGraph(cards: Card[], links: Link[], columns: number, onManageCard: ManageCard, manual: ManualPositions) {
   const cardIds = new Set(cards.map(({ id }) => id));
   const validLinks = links.filter(({ from, to }) => from !== to && cardIds.has(from) && cardIds.has(to));
   const rows = packRows(layout(cards, validLinks, columns), validLinks, columns);
@@ -169,7 +177,7 @@ function buildGraph(cards: Card[], links: Link[], columns: number, onManageCard:
         id: card.id,
         type: "card",
         className: "[&:has([data-card-actions-open])]:z-10!",
-        position: { x: column * (CARD_WIDTH + COLUMN_GAP), y },
+        position: manual[card.id] ?? { x: column * (CARD_WIDTH + COLUMN_GAP), y },
         data: { text: card.text, source: card.source, ports: [], onManageCard },
       });
       height = Math.max(height, cardHeight(card.text));
@@ -187,9 +195,49 @@ function buildGraph(cards: Card[], links: Link[], columns: number, onManageCard:
   }
 
   const edges: RelationEdge[] = [];
+  const heights = new Map(cards.map((card) => [card.id, cardHeight(card.text)]));
+  const center = (id: string) => {
+    const { x, y: top } = nodes.get(id)!.position;
+    return { x: x + CARD_WIDTH / 2, y: top + heights.get(id)! / 2 };
+  };
   for (const link of validLinks) {
     const from = positions.get(link.from)!;
     const to = positions.get(link.to)!;
+    const color = RELATION_COLORS[link.type];
+    const marker = { type: MarkerType.ArrowClosed, color };
+    const sourceHandle = `${link.id}-source`;
+    const targetHandle = `${link.id}-target`;
+    const edge = {
+      id: link.id,
+      source: link.from,
+      target: link.to,
+      sourceHandle,
+      targetHandle,
+      type: "relation" as const,
+      className: "cursor-pointer",
+      interactionWidth: 18,
+      label: RELATION_LABELS[link.type],
+      labelStyle: { fill: color, fontWeight: 700 },
+      labelBgStyle: { fill: "#ffffff", fillOpacity: 0.9 },
+      style: { stroke: color, strokeWidth: 2, strokeDasharray: link.status === "proposed" ? "6 5" : undefined },
+      markerStart: link.type === "contrast" ? marker : undefined,
+      markerEnd: marker,
+    };
+
+    if (manual[link.from] || manual[link.to]) {
+      // 手で動かした付箋：中心どうしの位置関係で、出る辺と入る辺を決める
+      const a = center(link.from);
+      const b = center(link.to);
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const sideways = Math.abs(dx) * 0.6 > Math.abs(dy);
+      const sourceSide = sideways ? (dx > 0 ? Position.Right : Position.Left) : (dy > 0 ? Position.Bottom : Position.Top);
+      const targetSide = sideways ? (dx > 0 ? Position.Left : Position.Right) : (dy > 0 ? Position.Top : Position.Bottom);
+      nodes.get(link.from)?.data.ports.push({ id: sourceHandle, side: sourceSide, offset: 0, type: "source" });
+      nodes.get(link.to)?.data.ports.push({ id: targetHandle, side: targetSide, offset: 0, type: "target" });
+      edges.push({ ...edge, data: { route: "free" } });
+      continue;
+    }
 
     const rowDistance = Math.abs(from.row - to.row);
     const horizontal = rowDistance === 0 && Math.abs(from.column - to.column) === 1;
@@ -230,27 +278,9 @@ function buildGraph(cards: Card[], links: Link[], columns: number, onManageCard:
       }
     }
 
-    const sourceHandle = `${link.id}-source`;
-    const targetHandle = `${link.id}-target`;
     nodes.get(link.from)?.data.ports.push({ id: sourceHandle, side: sourceSide, offset: 0, type: "source" });
     nodes.get(link.to)?.data.ports.push({ id: targetHandle, side: targetSide, offset: 0, type: "target" });
-    const color = RELATION_COLORS[link.type];
-    const marker = { type: MarkerType.ArrowClosed, color };
-    edges.push({
-      id: link.id,
-      source: link.from,
-      target: link.to,
-      sourceHandle,
-      targetHandle,
-      type: "relation",
-      data: { route, bend },
-      label: RELATION_LABELS[link.type],
-      labelStyle: { fill: color, fontWeight: 700 },
-      labelBgStyle: { fill: "#ffffff", fillOpacity: 0.9 },
-      style: { stroke: color, strokeWidth: 2, strokeDasharray: link.status === "proposed" ? "6 5" : undefined },
-      markerStart: link.type === "contrast" ? marker : undefined,
-      markerEnd: marker,
-    });
+    edges.push({ ...edge, data: { route, bend } });
   }
 
   for (const node of nodes.values()) {
@@ -266,12 +296,17 @@ function buildGraph(cards: Card[], links: Link[], columns: number, onManageCard:
 }
 
 function RelationEdgeView({
-  id, data, sourceX, sourceY, targetX, targetY, markerStart, markerEnd, style, label, labelStyle, labelBgStyle,
+  id, data, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition,
+  markerStart, markerEnd, style, label, labelStyle, labelBgStyle, interactionWidth,
 }: EdgeProps<RelationEdge>) {
   let path = `M ${sourceX} ${sourceY} L ${targetX} ${targetY}`;
   let labelX = (sourceX + targetX) / 2;
   let labelY = (sourceY + targetY) / 2;
-  if (data?.route === "horizontal" && sourceY !== targetY) {
+  if (data?.route === "free") {
+    [path, labelX, labelY] = getSmoothStepPath({
+      sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition, borderRadius: 10, offset: 16,
+    });
+  } else if (data?.route === "horizontal" && sourceY !== targetY) {
     path = `M ${sourceX} ${sourceY} H ${labelX} V ${targetY} H ${targetX}`;
   } else if (data?.route === "vertical") {
     const { gutter, startY = labelY, endY = startY } = data.bend ?? {};
@@ -292,7 +327,7 @@ function RelationEdgeView({
       data-label-y={labelY}
       data-arrow-start={markerStart ? "" : undefined}
     >
-      <BaseEdge {...{ id, path, labelX, labelY, markerStart, markerEnd, style, label, labelStyle, labelBgStyle }} />
+      <BaseEdge {...{ id, path, labelX, labelY, markerStart, markerEnd, style, label, labelStyle, labelBgStyle, interactionWidth }} />
     </g>
   );
 }
@@ -302,6 +337,8 @@ function CardNodeView({ id, data }: NodeProps<CardNode>) {
   const actionsRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [actionsOpen, setActionsOpen] = useState(false);
+  // 矢印をドラッグ中なら、つなぎ始めた付箋のID（それ以外の付箋は全体が受け口になる）
+  const connectingFrom = useConnection((connection) => connection.inProgress ? connection.fromNode.id : null);
   useEffect(() => updateNodeInternals(id), [data.ports, id, updateNodeInternals]);
 
   useEffect(() => {
@@ -326,7 +363,14 @@ function CardNodeView({ id, data }: NodeProps<CardNode>) {
       style={{ width: CARD_WIDTH }}
       onMouseLeave={() => setActionsOpen(false)}
     >
-      <p data-image-card-text title={data.source} className="whitespace-pre-wrap">{data.text}</p>
+      <p
+        data-image-card-text
+        title={`${data.source}\n\n（ダブルクリックで編集・ドラッグで移動）`}
+        className="whitespace-pre-wrap"
+        onDoubleClick={() => data.onManageCard(id, "edit")}
+      >
+        {data.text}
+      </p>
       <div
         ref={actionsRef}
         data-card-actions-open={actionsOpen ? "" : undefined}
@@ -377,15 +421,51 @@ function CardNodeView({ id, data }: NodeProps<CardNode>) {
           }}
         />
       ))}
+      {/* 右端の丸をドラッグして、別の付箋の上で離すと矢印をつなげる */}
+      <Handle
+        id={CONNECT_SOURCE}
+        type="source"
+        position={Position.Right}
+        title="ドラッグして別の付箋につなぐ"
+        aria-label="矢印をつなぐ"
+        className={`size-3.5! border-2! border-white! bg-gray-700! transition-opacity
+          ${connectingFrom ? "opacity-0" : "opacity-0 group-hover/card:opacity-100"}`}
+      />
+      <Handle
+        id={CONNECT_TARGET}
+        type="target"
+        position={Position.Left}
+        isConnectableStart={false}
+        style={{
+          inset: 0, width: "100%", height: "100%", transform: "none", borderRadius: 4, border: "none",
+          background: connectingFrom && connectingFrom !== id ? "rgba(31,111,235,0.12)" : "transparent",
+          pointerEvents: connectingFrom && connectingFrom !== id ? "all" : "none",
+        }}
+      />
     </div>
   );
 }
 
+const CONNECT_SOURCE = "connect-source";
+const CONNECT_TARGET = "connect-target";
 const nodeTypes = { card: CardNodeView };
 const edgeTypes = { relation: RelationEdgeView };
 
-export function Board({ cards, links, onManageCard }: { cards: Card[]; links: Link[]; onManageCard: ManageCard }) {
+export function Board({
+  cards, links, onManageCard, onSelectLink, onConnectCards, onMoveCard,
+}: {
+  cards: Card[];
+  links: Link[];
+  onManageCard: ManageCard;
+  /** 矢印をクリックしたとき（種類・向きの修正や削除） */
+  onSelectLink: (id: string) => void;
+  /** 付箋から付箋へ矢印をドラッグしてつないだとき */
+  onConnectCards: (from: string, to: string) => void;
+  /** 付箋を手で動かし終えたとき */
+  onMoveCard: (id: string) => void;
+}) {
   const boardRef = useRef<HTMLDivElement>(null);
+  const [manual, setManual] = useState<ManualPositions>({});
   const [columns, setColumns] = useState(1);
   const [savingImage, setSavingImage] = useState(false);
   const [imageStatus, setImageStatus] = useState("");
@@ -400,8 +480,22 @@ export function Board({ cards, links, onManageCard }: { cards: Card[]; links: Li
     return () => observer.disconnect();
   }, []);
   const { nodes, edges } = useMemo(
-    () => buildGraph(cards, links, columns, onManageCard), [cards, links, columns, onManageCard],
+    () => buildGraph(cards, links, columns, onManageCard, manual), [cards, links, columns, onManageCard, manual],
   );
+  const movedCount = cards.filter(({ id }) => manual[id]).length;
+
+  const onNodesChange: OnNodesChange<CardNode> = (changes) => {
+    const moves = changes.getByType("position").filter((change) => change.position);
+    if (!moves.length) return;
+    setManual((previous) => {
+      const next = { ...previous };
+      for (const { id, position } of moves) next[id] = position!;
+      return next;
+    });
+  };
+  const onConnect = ({ source, target }: Connection) => {
+    if (source && target && source !== target) onConnectCards(source, target);
+  };
 
   const downloadImage = async () => {
     if (!boardRef.current || savingImage) return;
@@ -419,7 +513,13 @@ export function Board({ cards, links, onManageCard }: { cards: Card[]; links: Li
   return (
     <div ref={boardRef} className="h-full w-full">
       <ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
-        nodesDraggable={false} deleteKeyCode={null} defaultViewport={{ x: BOARD_MARGIN, y: 64, zoom: 1 }}>
+        onNodesChange={onNodesChange}
+        onNodeDragStop={(_, node) => onMoveCard(node.id)}
+        onConnect={onConnect}
+        isValidConnection={({ source, target }) => source !== target}
+        onEdgeClick={(_, edge) => onSelectLink(edge.id)}
+        connectionRadius={30}
+        deleteKeyCode={null} defaultViewport={{ x: BOARD_MARGIN, y: 64, zoom: 1 }}>
         <Background />
         <Controls showInteractive={false} />
         <Panel position="top-left" className="max-w-[90%]">
@@ -436,6 +536,12 @@ export function Board({ cards, links, onManageCard }: { cards: Card[]; links: Li
               className="rounded bg-white/90 px-3 py-2 text-xs font-medium text-gray-700 shadow disabled:opacity-50">
               {savingImage ? "保存中…" : "画像を保存"}
             </button>
+            {movedCount > 0 && (
+              <button type="button" onClick={() => setManual({})}
+                className="rounded bg-white/90 px-3 py-2 text-xs font-medium text-gray-700 shadow">
+                自動で並べ直す
+              </button>
+            )}
           </div>
           <p role="status" className={imageStatus ? "mt-1 w-fit rounded bg-white/90 px-2 py-1 text-xs text-gray-700" : "sr-only"}>
             {imageStatus}

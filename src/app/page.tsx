@@ -5,7 +5,9 @@ import { Board } from "@/components/board/Board";
 import { useMicCapture } from "@/hooks/useMicCapture";
 import { useSpeech } from "@/hooks/useSpeech";
 import { analyzeChunk, groupSentences, splitAnalyzeLine, transcribeFile, withPeriod } from "@/lib/api";
-import { MAX_AUDIO_BYTES, MAX_CARD_TEXT_LENGTH, RELATION_COLORS, RELATION_LABELS, type Card, type Link } from "@/lib/schema";
+import {
+  MAX_AUDIO_BYTES, MAX_CARD_TEXT_LENGTH, RELATION_COLORS, RELATION_LABELS, RelationType, type Card, type Link,
+} from "@/lib/schema";
 
 type TranscriptLine = {
   id: string;
@@ -24,6 +26,8 @@ type FailedChunk = {
 type FileAnalysis = { name: string; sentenceCount: number; failedIds: string[] };
 type BoardCard = Card & { lineIds: string[]; order: number };
 type CardAction = { card: Card; kind: "edit" | "delete"; busy?: boolean; error?: string };
+/** 矢印の修正：既存の矢印を直すか、ドラッグでつないだ新しい矢印の種類を選ぶ */
+type LinkAction = { id: string } | { from: string; to: string };
 const REBUILD_INTERVAL_MS = 60_000;
 
 function associateCards(cards: Card[], lineIds: string[]): BoardCard[] {
@@ -44,6 +48,7 @@ export default function Home() {
   const [cards, setCards] = useState<Card[]>([]);
   const [links, setLinks] = useState<Link[]>([]);
   const [cardAction, setCardAction] = useState<CardAction | null>(null);
+  const [linkAction, setLinkAction] = useState<LinkAction | null>(null);
   const [pending, setPending] = useState(0);
   const [apiError, setApiError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -67,6 +72,7 @@ export default function Home() {
   const queueRef = useRef<Promise<unknown>>(Promise.resolve());
   const linesRef = useRef<TranscriptLine[]>([]);
   const lineSeqRef = useRef(0);
+  const linkSeqRef = useRef(0);
   const analysisScopeRef = useRef<AbortController | null>(null);
 
   const updateCards = useCallback((next: BoardCard[]) => {
@@ -190,10 +196,13 @@ export default function Home() {
         const generated = associateCards(res.cards, lineIds).filter((card) =>
           !handled.some((prior) => prior.text === card.text && (prior.order === card.order || prior.source === card.source)),
         );
-        updateCards([...retained, ...generated]);
-        const liveIds = new Set([...retainedIds, ...generated.map(({ id }) => id)]);
+        // AIの応答を待つ間に、手で動かしたり矢印を直したりした付箋も残す
+        const kept = cardsRef.current.filter((card) => retainedIds.has(card.id) || manual.has(card.id));
+        const keptIds = new Set(kept.map(({ id }) => id));
+        updateCards([...kept, ...generated]);
+        const liveIds = new Set([...keptIds, ...generated.map(({ id }) => id)]);
         updateLinks([
-          ...linksRef.current.filter((link) => retainedIds.has(link.from) && retainedIds.has(link.to)),
+          ...linksRef.current.filter((link) => keptIds.has(link.from) && keptIds.has(link.to)),
           ...res.links.filter((link) => liveIds.has(link.from) && liveIds.has(link.to)),
         ]);
         lineIds.forEach((id) => rebuiltLinesRef.current.add(id));
@@ -214,6 +223,36 @@ export default function Home() {
     const card = cardsRef.current.find((item) => item.id === id);
     if (card) setCardAction({ card, kind });
   }, []);
+
+  /** 手を加えた付箋は、録音後の再構築でAIに作り直されないようにする */
+  const markManual = useCallback((ids: string[]) => {
+    for (const id of ids) {
+      const card = cardsRef.current.find((item) => item.id === id);
+      if (card && !manualCardsRef.current.has(id)) manualCardsRef.current.set(id, card);
+    }
+  }, []);
+
+  const connectCards = useCallback((from: string, to: string) => {
+    const existing = linksRef.current.find((link) =>
+      (link.from === from && link.to === to) || (link.from === to && link.to === from));
+    setLinkAction(existing ? { id: existing.id } : { from, to });
+  }, []);
+
+  /** 矢印を保存する（type が null なら削除）。手で直した矢印は確定（実線）にする */
+  const saveLink = (action: LinkAction, from: string, to: string, type: RelationType | null) => {
+    const others = linksRef.current.filter((link) => !("id" in action) || link.id !== action.id);
+    if (type) {
+      // 同じ2枚の間の矢印は1本にまとめる
+      const rest = others.filter((link) =>
+        !((link.from === from && link.to === to) || (link.from === to && link.to === from)));
+      const id = "id" in action ? action.id : `link-manual-${linkSeqRef.current++}`;
+      updateLinks([...rest, { id, from, to, type, status: "confirmed" }]);
+    } else {
+      updateLinks(others);
+    }
+    markManual([from, to]);
+    setLinkAction(null);
+  };
 
   const applyCardAction = (action: CardAction, text: string) => {
     const signal = analysisScopeRef.current?.signal;
@@ -482,7 +521,14 @@ export default function Home() {
 
       <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[1fr_340px]">
         <section className="min-h-[400px]">
-          <Board cards={cards} links={links} onManageCard={openCardAction} />
+          <Board
+            cards={cards}
+            links={links}
+            onManageCard={openCardAction}
+            onSelectLink={(id) => setLinkAction({ id })}
+            onConnectCards={connectCards}
+            onMoveCard={(id) => markManual([id])}
+          />
         </section>
 
         <aside className="flex min-h-0 flex-col border-l border-gray-200 dark:border-gray-700">
@@ -567,7 +613,7 @@ export default function Home() {
               {interim && <li className="py-1 text-gray-400">{interim}</li>}
             </ol>
           ) : (
-            <RelationList cards={cards} links={links} />
+            <RelationList cards={cards} links={links} onSelect={(id) => setLinkAction({ id })} />
           )}
 
           <form
@@ -601,6 +647,24 @@ export default function Home() {
           onSubmit={(text) => applyCardAction(cardAction, text)}
         />
       )}
+      {linkAction && (() => {
+        const link = "id" in linkAction ? links.find((item) => item.id === linkAction.id) : undefined;
+        const from = link?.from ?? ("from" in linkAction ? linkAction.from : "");
+        const to = link?.to ?? ("to" in linkAction ? linkAction.to : "");
+        const text = (id: string) => cards.find((card) => card.id === id)?.text;
+        if ((("id" in linkAction) && !link) || !text(from) || !text(to)) return null;
+        return (
+          <LinkDialog
+            key={"id" in linkAction ? linkAction.id : `${from}-${to}`}
+            isNew={!link}
+            from={{ id: from, text: text(from)! }}
+            to={{ id: to, text: text(to)! }}
+            type={link?.type ?? "cause"}
+            onCancel={() => setLinkAction(null)}
+            onSave={(nextFrom, nextTo, type) => saveLink(linkAction, nextFrom, nextTo, type)}
+          />
+        );
+      })()}
     </main>
   );
 }
@@ -654,8 +718,85 @@ function CardActionDialog({
   );
 }
 
+/** 矢印の種類・向きの修正、削除。新しくつないだ矢印は種類を選んで追加する */
+function LinkDialog({
+  isNew, from, to, type, onCancel, onSave,
+}: {
+  isNew: boolean;
+  from: { id: string; text: string };
+  to: { id: string; text: string };
+  type: RelationType;
+  onCancel: () => void;
+  onSave: (from: string, to: string, type: RelationType | null) => void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const [selected, setSelected] = useState<RelationType>(type);
+  const [reversed, setReversed] = useState(false);
+  useEffect(() => {
+    const dialog = ref.current;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, []);
+  const [a, b] = reversed ? [to, from] : [from, to];
+  const reading = {
+    cause: `「${a.text}」だから「${b.text}」`,
+    example: `「${b.text}」は「${a.text}」の例`,
+    supplement: `「${a.text}」は「${b.text}」の補足`,
+    contrast: `「${a.text}」に対して「${b.text}」`,
+  }[selected];
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby="link-action-title"
+      onCancel={(e) => { e.preventDefault(); onCancel(); }}
+      className="m-auto w-11/12 max-w-md rounded-lg border border-gray-300 bg-white p-5 text-gray-900 shadow-xl backdrop:bg-black/40 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
+    >
+      <form onSubmit={(e) => { e.preventDefault(); onSave(a.id, b.id, selected); }} className="space-y-4">
+        <h2 id="link-action-title" className="font-bold">{isNew ? "矢印をつなぐ" : "矢印を修正"}</h2>
+        <fieldset className="grid grid-cols-2 gap-2">
+          <legend className="mb-1 text-sm text-gray-600 dark:text-gray-300">関係の種類</legend>
+          {RelationType.options.map((option) => (
+            <label key={option}
+              className={`flex cursor-pointer items-center gap-2 rounded border px-2 py-1.5 text-sm ${
+                selected === option ? "border-2" : "border-gray-300 dark:border-gray-600"
+              }`}
+              style={selected === option ? { borderColor: RELATION_COLORS[option] } : undefined}
+            >
+              <input type="radio" name="type" value={option} checked={selected === option}
+                onChange={() => setSelected(option)} />
+              <span className="font-bold" style={{ color: RELATION_COLORS[option] }}>
+                {option === "contrast" ? "↔" : "→"} {RELATION_LABELS[option]}
+              </span>
+            </label>
+          ))}
+        </fieldset>
+        <div className="space-y-2 rounded bg-gray-50 p-3 text-sm dark:bg-gray-800">
+          <p className="wrap-anywhere">{reading}</p>
+          {selected !== "contrast" && (
+            <button type="button" onClick={() => setReversed(!reversed)} className="rounded border px-2 py-1 text-xs">
+              ⇄ 向きを逆にする
+            </button>
+          )}
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          {isNew ? <span /> : (
+            <button type="button" onClick={() => onSave(a.id, b.id, null)}
+              className="rounded border border-red-300 px-3 py-1.5 text-red-700 dark:text-red-400">
+              矢印を削除
+            </button>
+          )}
+          <div className="flex gap-2">
+            <button type="button" onClick={onCancel} className="rounded border px-3 py-1.5">キャンセル</button>
+            <button type="submit" className="rounded bg-blue-700 px-3 py-1.5 text-white">{isNew ? "つなぐ" : "保存"}</button>
+          </div>
+        </div>
+      </form>
+    </dialog>
+  );
+}
+
 /** 矢印を文章で読めるようにした一覧 */
-function RelationList({ cards, links }: { cards: Card[]; links: Link[] }) {
+function RelationList({ cards, links, onSelect }: { cards: Card[]; links: Link[]; onSelect: (id: string) => void }) {
   const text = useMemo(() => new Map(cards.map((c) => [c.id, c.text])), [cards]);
   if (!links.length) {
     return <p className="flex-1 border-t border-gray-200 px-4 py-3 text-sm text-gray-500 dark:border-gray-700">まだ関係はありません</p>;
@@ -672,7 +813,15 @@ function RelationList({ cards, links }: { cards: Card[]; links: Link[] }) {
           contrast: [from, "⇔", to],
         }[l.type];
         return (
-          <li key={l.id} className="rounded border border-gray-200 p-2 dark:border-gray-700">
+          <li key={l.id}>
+            <button
+              type="button"
+              onClick={() => onSelect(l.id)}
+              title="クリックで種類・向きを修正"
+              className={`w-full rounded border p-2 text-left hover:bg-gray-50 dark:hover:bg-gray-800 ${
+                l.status === "proposed" ? "border-dashed border-gray-300 dark:border-gray-600" : "border-gray-200 dark:border-gray-700"
+              }`}
+            >
             <span
               className="mr-2 rounded px-1.5 py-0.5 text-xs font-bold text-white"
               style={{ background: RELATION_COLORS[l.type] }}
@@ -684,6 +833,7 @@ function RelationList({ cards, links }: { cards: Card[]; links: Link[] }) {
               {sentence[1]}
             </span>
             {sentence[2]}
+            </button>
           </li>
         );
       })}
