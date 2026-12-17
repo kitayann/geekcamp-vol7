@@ -460,7 +460,7 @@ function CardNodeView({ id, data }: NodeProps<CardNode>) {
         style={{ background: color.tape }} />
       <p
         data-image-card-text
-        title={`${data.source}\n\n（ダブルクリックで編集・ドラッグで移動）`}
+        title={`${data.source || "（元の発言はわかりません）"}\n\n（ダブルクリックで編集・ドラッグで移動）`}
         className="relative flex size-full items-center justify-center text-center whitespace-pre-wrap"
         style={{ padding: `${NOTE_PADDING + 2}px ${NOTE_PADDING - 2}px ${NOTE_PADDING}px` }}
         onDoubleClick={() => data.onManageCard(id, "edit")}

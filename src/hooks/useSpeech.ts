@@ -49,8 +49,13 @@ const noopSubscribe = () => () => {};
 
 const PAUSE_MS = 2500; // これだけ新しい文が来なければ「話の切れ目」として送る
 const MAX_SENTENCES = 4; // これだけ文がたまったら、間を待たずに送る
-const MIN_SENTENCE_CHARS = 5; // これ以下の短い切れ端（つなぎ言葉など）は、次の文とまとめる
+const MIN_SENTENCE_CHARS = 5; // これ以下の短い切れ端（「その結果」「また」など）は、話が続けば次の文とまとめる
 const END_MARK = /[。！？!?]$/;
+/**
+ * Chromeは句読点を付けず、話の間を空白にして返す。
+ * 日本語どうしの間の空白と、句読点のあとで文に分ける。英単語のまわりの空白（「Web Speech API を」）では分けない。
+ */
+const SENTENCE_BREAK = /(?<=[^\x00-\x7F])[\s　]+(?=[^\x00-\x7F])|(?<=[。！？!?])(?![。！？!?])/;
 const NETWORK_RETRY_DELAYS = [1000, 2000, 4000];
 
 function detachRecognition(rec: Recognition) {
@@ -88,6 +93,7 @@ export function useSpeech({ chunkMs = 30_000, onChunk, onLine, onFinish }: Optio
   const bufferRef = useRef("");
   const bufferLinesRef = useRef<string[]>([]);
   const interimRef = useRef(""); // まだ確定していない途中の文（止まったときに拾う）
+  const headRef = useRef(""); // 次の文の頭につなぐ短い切れ端（話が途切れたら、それだけで1文にする）
   const speakingRef = useRef(false);
   const pauseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -101,8 +107,8 @@ export function useSpeech({ chunkMs = 30_000, onChunk, onLine, onFinish }: Optio
     onFinishRef.current = onFinish;
   }, [onChunk, onLine, onFinish]);
 
-  /** たまっている文をすぐに送る */
-  const flush = useCallback(() => {
+  /** たまっている文を送る（短い切れ端は残したまま） */
+  const send = useCallback(() => {
     if (pauseTimerRef.current) clearTimeout(pauseTimerRef.current);
     pauseTimerRef.current = null;
     const text = bufferRef.current.trim();
@@ -112,46 +118,60 @@ export function useSpeech({ chunkMs = 30_000, onChunk, onLine, onFinish }: Optio
     if (text) onChunkRef.current(text, sentences);
   }, []);
 
-  const schedulePause = useCallback(() => {
-    if (pauseTimerRef.current) clearTimeout(pauseTimerRef.current);
-    pauseTimerRef.current = bufferRef.current && !speakingRef.current ? setTimeout(flush, PAUSE_MS) : null;
-  }, [flush]);
-
-  /**
-   * 確定した文を記録して、送る分にためる
-   * Chromeは句読点を付けず、話の間を空白にして返すので、空白と句読点で文に分ける
-   */
-  const commit = useCallback((t: string) => {
-    const pieces = t
-      .split(/[\s　]+|(?<=[。！？!?])(?![。！？!?])/)
-      .map((x) => x.trim())
-      .filter(Boolean);
-    // 「その結果」「また」のような短い切れ端は、次の文の頭につなげる
-    const sentences: string[] = [];
-    let head = "";
-    for (const piece of pieces) {
-      if (piece.length <= MIN_SENTENCE_CHARS && !END_MARK.test(piece)) {
-        head += `${piece}、`;
-        continue;
-      }
-      sentences.push(head + piece);
-      head = "";
-    }
-    if (head) sentences.push(head.replace(/、$/, ""));
-    for (const text of sentences.flatMap(splitAnalyzeLine)) {
+  /** 1文として記録して、送る分にためる */
+  const addSentence = useCallback((sentence: string) => {
+    for (const text of splitAnalyzeLine(sentence)) {
       bufferRef.current += END_MARK.test(text) ? text : `${text}。`;
       bufferLinesRef.current.push(text);
       setLines((prev) => [...prev, text]);
       onLineRef.current?.(text);
-      if (bufferLinesRef.current.length >= MAX_SENTENCES) flush();
+      if (bufferLinesRef.current.length >= MAX_SENTENCES) send();
     }
+  }, [send]);
+
+  /** 話が途切れた・止めたときに呼ぶ。残っている短い切れ端も1文にして、すぐに送る */
+  const flush = useCallback(() => {
+    const head = headRef.current.replace(/、$/, "");
+    headRef.current = "";
+    if (head) {
+      addSentence(head);
+      setInterim(interimRef.current.trim());
+    }
+    send();
+  }, [addSentence, send]);
+
+  const schedulePause = useCallback(() => {
+    if (pauseTimerRef.current) clearTimeout(pauseTimerRef.current);
+    const waiting = bufferRef.current || headRef.current;
+    pauseTimerRef.current = waiting && !speakingRef.current ? setTimeout(flush, PAUSE_MS) : null;
   }, [flush]);
+
+  /**
+   * 確定した認識結果を文に分けて記録する
+   * 「その結果」「また」のような短い切れ端は、すぐには文にせず次の文の頭につなげる。
+   * 別々の認識結果で届いても、話が続いていればつながる。途切れたら（flush）それだけで1文にする。
+   */
+  const commit = useCallback((t: string) => {
+    const pieces = t
+      .split(SENTENCE_BREAK)
+      .map((x) => x.replace(/[\s　]+/g, " ").trim())
+      .filter(Boolean);
+    for (const piece of pieces) {
+      if (piece.length <= MIN_SENTENCE_CHARS && !END_MARK.test(piece)) {
+        headRef.current += `${piece}、`;
+        continue;
+      }
+      const sentence = headRef.current + piece;
+      headRef.current = "";
+      addSentence(sentence);
+    }
+  }, [addSentence]);
 
   /** 途中の文が残っていれば確定扱いにする */
   const commitInterim = useCallback(() => {
     commit(interimRef.current);
     interimRef.current = "";
-    setInterim("");
+    setInterim(headRef.current.replace(/、$/, ""));
   }, [commit]);
 
   const finish = useCallback((rec: Recognition) => {
@@ -202,7 +222,7 @@ export function useSpeech({ chunkMs = 30_000, onChunk, onLine, onFinish }: Optio
         else if (i >= e.resultIndex) commit(r[0].transcript);
       }
       interimRef.current = temp;
-      setInterim(temp.trim());
+      setInterim((headRef.current + temp).trim());
       networkRetries = 0;
       setError(null);
       schedulePause();
@@ -307,6 +327,7 @@ export function useSpeech({ chunkMs = 30_000, onChunk, onLine, onFinish }: Optio
       bufferRef.current = "";
       bufferLinesRef.current = [];
       interimRef.current = "";
+      headRef.current = "";
     };
   }, []);
 
