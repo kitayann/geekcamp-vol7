@@ -55,6 +55,14 @@ export const ReviewLinksRequest = z.object({
   links: z.array(Link).max(10_000),
 });
 export type ReviewLinksRequest = z.infer<typeof ReviewLinksRequest>;
+const SectionCard = Card.pick({ id: true, text: true });
+export const ConnectSectionsRequest = z.object({
+  mode: z.literal("connect-sections"),
+  sectionCards: z.array(SectionCard).min(1).max(20),
+  before: z.array(SectionCard).max(15),
+  after: z.array(SectionCard).max(15),
+});
+export type ConnectSectionsRequest = z.infer<typeof ConnectSectionsRequest>;
 const ChunkRequest = z.object({
   mode: z.literal("chunk").optional(),
   chunk: z.string().min(1).max(5000), // 区切った文字起こし
@@ -72,6 +80,10 @@ export const AnalyzeRequest = z.union([
   }),
 ]);
 export type AnalyzeRequest = z.infer<typeof AnalyzeRequest>;
+
+export type BoardAnalysisRequest = AnalyzeRequest | ReviewLinksRequest | ConnectSectionsRequest;
+
+export const analysisTimeoutMs = (mode: BoardAnalysisRequest["mode"]) => mode === "rebuild" ? 55_000 : 25_000;
 
 /** 聞き間違いの補正（lines の index 番目の文を text に直す） */
 export const Correction = z.object({

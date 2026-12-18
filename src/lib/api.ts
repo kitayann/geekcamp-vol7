@@ -1,4 +1,4 @@
-import { AnalyzeResponse, MAX_ANALYZE_LINE_LENGTH, TranscribeResponse, type AnalyzeRequest, type ReviewLinksRequest } from "./schema";
+import { AnalyzeResponse, analysisTimeoutMs, MAX_ANALYZE_LINE_LENGTH, TranscribeResponse, type BoardAnalysisRequest } from "./schema";
 
 /** エラーの返り値から、画面に出すメッセージを取り出す */
 async function errorMessage(res: Response, fallback: string) {
@@ -7,15 +7,21 @@ async function errorMessage(res: Response, fallback: string) {
 }
 
 /** 画面側から /api/analyze を呼ぶ */
-export async function analyzeChunk(req: AnalyzeRequest | ReviewLinksRequest, signal?: AbortSignal): Promise<AnalyzeResponse> {
-  const res = await fetch("/api/analyze", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(req),
-    signal,
-  });
-  if (!res.ok) throw new Error(await errorMessage(res, "AIの処理に失敗しました"));
-  return AnalyzeResponse.parse(await res.json());
+export async function analyzeChunk(req: BoardAnalysisRequest, signal: AbortSignal): Promise<AnalyzeResponse> {
+  const timeout = AbortSignal.timeout(analysisTimeoutMs(req.mode));
+  try {
+    const res = await fetch("/api/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(req),
+      signal: AbortSignal.any([signal, timeout]),
+    });
+    if (!res.ok) throw new Error(await errorMessage(res, "AIの処理に失敗しました"));
+    return AnalyzeResponse.parse(await res.json());
+  } catch (error) {
+    if (timeout.aborted && !signal.aborted) throw new Error("AI分析が時間内に完了しませんでした。もう一度お試しください");
+    throw error;
+  }
 }
 
 /** 画面側から /api/transcribe を呼ぶ（録音ファイルの文字起こし） */

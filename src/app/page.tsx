@@ -25,15 +25,19 @@ type TranscriptLine = {
 type FailedChunk = {
   text: string;
   lineIds: string[];
+  mic: boolean;
   retrying?: boolean;
 };
 
 type FileAnalysis = { name: string; sentenceCount: number; failedIds: string[] };
 type BoardCard = Card & { lineIds: string[]; order: number };
-type CardAction = { card: Card; kind: "edit" | "delete"; busy?: boolean; error?: string };
+type CardAction = { card: Card; kind: "edit" | "delete"; error?: string };
 /** 矢印の修正：既存の矢印を直すか、ドラッグでつないだ新しい矢印の種類を選ぶ */
 type LinkAction = { id: string } | { from: string; to: string };
 const REBUILD_INTERVAL_MS = 60_000;
+const MAX_PARALLEL_MIC_CHUNKS = 3;
+
+const linkPair = (from: string, to: string) => JSON.stringify([from, to].sort());
 const SAVE_DELAY_MS = 400; // 変更がこれだけ落ち着いたらブラウザに保存する
 const LAST_BOARD_KEY = "nodify:last-board";
 
@@ -44,6 +48,7 @@ type SavedBoard = {
   links: Link[];
   lines: TranscriptLine[];
   manualCards: BoardCard[]; // 手を加えた付箋（再構築で作り直さない）
+  manualLinkPairs?: string[]; // 手で直した矢印の2枚の組（AIに上書きさせない。古い保存には無い）
   layout: BoardLayout;
   sections?: BoardSection[]; // 「ここから新しく始める」の区切り（古い保存には無い）
 };
@@ -234,6 +239,7 @@ function Workspace({ saved, onSave, onBusyChange }: {
   const [cardAction, setCardAction] = useState<CardAction | null>(null);
   const [linkAction, setLinkAction] = useState<LinkAction | null>(null);
   const [pending, setPending] = useState(0);
+  const [cardJobs, setCardJobs] = useState(0); // pending のうち、付箋を作る分析（矢印だけの見直しは含めない）
   const [apiError, setApiError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [lines, setLines] = useState<TranscriptLine[]>(initial.lines);
@@ -242,6 +248,7 @@ function Workspace({ saved, onSave, onBusyChange }: {
   const [fileBusy, setFileBusy] = useState(false);
   const [failedChunks, setFailedChunks] = useState<Record<string, FailedChunk>>({});
   const [failedRebuild, setFailedRebuild] = useState<{ lineIds: string[]; message: string } | null>(null);
+  const [failedRelations, setFailedRelations] = useState<Record<string, { cardIds: string[]; message: string; retry: () => void }>>({});
   const [tab, setTab] = useState<"transcript" | "relations">("transcript");
   const [copyStatus, setCopyStatus] = useState("");
   const [geminiAvailable, setGeminiAvailable] = useState<boolean | null>(null);
@@ -250,11 +257,15 @@ function Workspace({ saved, onSave, onBusyChange }: {
   const [micStarting, setMicStarting] = useState(false);
   const micStartingRef = useRef(false);
   const cardsRef = useRef<BoardCard[]>(initial.cards);
+  const openCardIdRef = useRef<string | null>(null);
   const linksRef = useRef<Link[]>(initial.links);
   const manualCardsRef = useRef(new Map<string, BoardCard>(saved?.manualCards.map((card) => [card.id, card])));
-  const cardActionPending = useRef(false);
+  const manualLinkPairsRef = useRef(new Set<string>(saved?.manualLinkPairs));
   const rebuiltLinesRef = useRef(new Set<string>());
   const queueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const rebuildBarrierRef = useRef<Promise<unknown>>(Promise.resolve());
+  const activeMicChunksRef = useRef(new Map<string, { lineIds: string[]; job: Promise<boolean> }>());
+  const runningMicChunksRef = useRef(new Set<Promise<boolean>>());
   const linesRef = useRef<TranscriptLine[]>(initial.lines);
   const lineSeqRef = useRef(nextSeq(initial.lines.map(({ id }) => id), "line-"));
   const linkSeqRef = useRef(nextSeq(initial.links.map(({ id }) => id), "link-manual-"));
@@ -275,6 +286,7 @@ function Workspace({ saved, onSave, onBusyChange }: {
       links: linksRef.current,
       lines: linesRef.current,
       manualCards: [...manualCardsRef.current.values()],
+      manualLinkPairs: [...manualLinkPairsRef.current],
       layout: layoutRef.current,
       sections: sectionsRef.current,
     });
@@ -308,8 +320,18 @@ function Workspace({ saved, onSave, onBusyChange }: {
     setCards(cardsRef.current);
   }, []);
   const updateLinks = useCallback((next: Link[]) => {
-    linksRef.current = next;
-    setLinks(next);
+    const liveIds = new Set(cardsRef.current.map(({ id }) => id));
+    linksRef.current = next.filter(({ from, to }) => liveIds.has(from) && liveIds.has(to));
+    setLinks(linksRef.current);
+  }, []);
+
+  const clearRelationFailure = useCallback((id: string) => {
+    setFailedRelations((previous) => {
+      if (!(id in previous)) return previous;
+      const next = { ...previous };
+      delete next[id];
+      return next;
+    });
   }, []);
 
   const copyTranscript = async () => {
@@ -328,6 +350,54 @@ function Workspace({ saved, onSave, onBusyChange }: {
     analysisScopeRef.current = scope;
     return () => scope.abort();
   }, []);
+
+  const connectSection = useCallback(async function connectSection(sectionIds: string[]) {
+    const signal = analysisScopeRef.current?.signal;
+    if (!signal || signal.aborted) return;
+    const key = `section-${sectionIds[0]}`;
+    clearRelationFailure(key);
+    await rebuildBarrierRef.current;
+    if (signal.aborted) return;
+
+    const ids = new Set(sectionIds);
+    const board = cardsRef.current;
+    const first = board.findIndex(({ id }) => ids.has(id));
+    if (first === -1) return;
+    const section = board.filter(({ id }) => ids.has(id));
+    const before = board.slice(0, first).slice(-15);
+    const after = board.slice(first + 1).filter(({ id }) => !ids.has(id)).slice(0, 15);
+    if (!before.length && !after.length) return;
+    const snapshot = new Map([...section, ...before, ...after].map((card) => [card.id, card]));
+    const forRequest = ({ id, text }: Card) => ({ id, text });
+
+    setPending((n) => n + 1);
+    try {
+      const { links } = await analyzeChunk({
+        mode: "connect-sections", sectionCards: section.map(forRequest), before: before.map(forRequest), after: after.map(forRequest),
+      }, signal);
+      if (signal.aborted) return;
+      const live = new Map(cardsRef.current.map((card) => [card.id, card]));
+      const used = new Set(linksRef.current.map(({ from, to }) => linkPair(from, to)));
+      const added = links.filter(({ from, to }) => {
+        const pair = linkPair(from, to);
+        if (used.has(pair) || manualLinkPairsRef.current.has(pair)) return false;
+        if (live.get(from) !== snapshot.get(from) || live.get(to) !== snapshot.get(to)) return false;
+        used.add(pair);
+        return true;
+      });
+      if (added.length) updateLinks([...linksRef.current, ...added]);
+    } catch {
+      if (!signal.aborted && cardsRef.current.some(({ id }) => ids.has(id))) {
+        setFailedRelations((previous) => ({ ...previous, [key]: {
+          cardIds: sectionIds,
+          message: "録音区間をつなぐ矢印の分析に失敗しました。",
+          retry: () => void connectSection(sectionIds),
+        } }));
+      }
+    } finally {
+      if (!signal.aborted) setPending((n) => n - 1);
+    }
+  }, [clearRelationFailure, updateLinks]);
 
   /** 文字起こし欄に文を足し、それぞれのidを返す */
   const addLines = useCallback((from: TranscriptLine["from"], texts: string[]) => {
@@ -349,18 +419,22 @@ function Workspace({ saved, onSave, onBusyChange }: {
    * 区切った文をAIに送る。前の結果を踏まえて関係を判断できるよう、1つずつ順番に処理する
    * lineIds は Gemini の補正候補を元の文字起こし行に対応させる
    */
-  const handleChunk = useCallback((text: string, lineIds: string[], retry = false) => {
+  const handleChunk = useCallback((text: string, lineIds: string[], mic = false, retry = false) => {
     const signal = analysisScopeRef.current?.signal;
     if (!signal || signal.aborted) return Promise.resolve(false);
     const id = lineIds[0];
-    if (retry) setFailedChunks((prev) => ({ ...prev, [id]: { text, lineIds, retrying: true } }));
+    const active = mic ? activeMicChunksRef.current.get(id) : undefined;
+    if (active) return active.job;
+    if (retry) setFailedChunks((prev) => ({ ...prev, [id]: { text, lineIds, mic, retrying: true } }));
     setPending((n) => n + 1);
-    const job = queueRef.current.then(async () => {
+    setCardJobs((n) => n + 1);
+    const analyze = async () => {
       if (signal.aborted) return false;
       try {
         if (lineIds.length && lineIds.every((lineId) => rebuiltLinesRef.current.has(lineId))) return true;
         setApiError(null);
-        const recentCards = cardsRef.current.slice(-15).map((c) => ({ id: c.id, text: c.text }));
+        const recent = mic ? [] : cardsRef.current.slice(-15);
+        const recentCards = recent.map(({ id, text }) => ({ id, text }));
         const ids = lineIds.slice(0, 30);
         const byId = new Map(linesRef.current.map((l) => [l.id, l]));
         const lineTexts = ids.map((id) => byId.get(id)?.text ?? "").filter(Boolean);
@@ -370,8 +444,11 @@ function Workspace({ saved, onSave, onBusyChange }: {
           recentCards,
         }, signal);
         if (signal.aborted) return false;
-        updateCards([...cardsRef.current, ...associateCards(res.cards, lineIds)]);
-        updateLinks([...linksRef.current, ...res.links]);
+        const generated = associateCards(res.cards, lineIds);
+        const staleIds = new Set(recent.filter((card) => !cardsRef.current.includes(card)).map(({ id }) => id));
+        updateCards([...cardsRef.current, ...generated]);
+        updateLinks([...linksRef.current, ...res.links.filter(({ from, to }) => !staleIds.has(from) && !staleIds.has(to))]);
+        if (mic && generated.length) void connectSection(generated.map(({ id }) => id));
         if (res.corrections.length && lineTexts.length === ids.length) {
           const fixes = new Map(res.corrections.map((c) => [ids[c.index], c.text]));
           linesRef.current = linesRef.current.map((l) =>
@@ -390,61 +467,101 @@ function Workspace({ saved, onSave, onBusyChange }: {
       } catch (e) {
         if (signal.aborted) return false;
         setApiError(e instanceof Error ? e.message : String(e));
-        if (id) setFailedChunks((prev) => ({ ...prev, [id]: { text, lineIds } }));
+        if (id) setFailedChunks((prev) => ({ ...prev, [id]: { text, lineIds, mic } }));
         return false;
       } finally {
-        if (!signal.aborted) setPending((n) => n - 1);
+        if (!signal.aborted) {
+          setPending((n) => n - 1);
+          setCardJobs((n) => n - 1);
+        }
       }
-    });
-    queueRef.current = job;
+    };
+    if (!mic) {
+      const job = queueRef.current.then(analyze);
+      queueRef.current = job;
+      return job;
+    }
+
+    const running = runningMicChunksRef.current;
+    const chunks = activeMicChunksRef.current;
+    const job = (async () => {
+      while (running.size >= MAX_PARALLEL_MIC_CHUNKS) await Promise.race(running);
+      const request = analyze();
+      running.add(request);
+      try {
+        return await request;
+      } finally {
+        running.delete(request);
+        chunks.delete(id);
+      }
+    })();
+    chunks.set(id, { lineIds, job });
     return job;
-  }, [updateCards, updateLinks]);
+  }, [connectSection, updateCards, updateLinks]);
 
   const rebuild = useCallback((lineIds: string[]) => {
     const signal = analysisScopeRef.current?.signal;
     if (!lineIds.length || !signal || signal.aborted) return;
     const selected = new Set(lineIds);
+    const overlaps = (ids: string[]) => ids.some((id) => selected.has(id));
+    const summaries = [...activeMicChunksRef.current.values()].filter(({ lineIds }) => overlaps(lineIds));
     setPending((n) => n + 1);
-    queueRef.current = queueRef.current.then(async () => {
-      if (signal.aborted) return;
+    setCardJobs((n) => n + 1);
+    const job = queueRef.current.then(async () => {
       try {
-        const byId = new Map(linesRef.current.map((line) => [line.id, line.text]));
-        const lines = lineIds.map((id) => byId.get(id)!);
+        await Promise.all(summaries.map(({ job }) => job));
         const manual = manualCardsRef.current;
-        const handled = [...manual.values()].filter((card) => card.lineIds.some((id) => selected.has(id)));
-        const retained = cardsRef.current.filter((card) => manual.has(card.id) || !card.lineIds.some((id) => selected.has(id)));
-        const retainedIds = new Set(retained.map((card) => card.id));
-        const res = await analyzeChunk({
-          mode: "rebuild",
-          lines,
-          recentCards: retained.slice(-5000).map(({ id, text }) => ({ id, text })),
-          manuallyHandled: handled.map(({ text, source }) => ({ text, source })),
-        }, signal);
-        if (signal.aborted) return;
-        const generated = associateCards(res.cards, lineIds).filter((card) =>
-          !handled.some((prior) => prior.text === card.text && (prior.order === card.order || prior.source === card.source)),
-        );
-        // AIの応答を待つ間に、手で動かしたり矢印を直したりした付箋も残す
-        const kept = cardsRef.current.filter((card) => retainedIds.has(card.id) || manual.has(card.id));
-        const keptIds = new Set(kept.map(({ id }) => id));
-        updateCards([...kept, ...generated]);
-        const liveIds = new Set([...keptIds, ...generated.map(({ id }) => id)]);
-        updateLinks([
-          ...linksRef.current.filter((link) => keptIds.has(link.from) && keptIds.has(link.to)),
-          ...res.links.filter((link) => liveIds.has(link.from) && liveIds.has(link.to)),
-        ]);
-        lineIds.forEach((id) => rebuiltLinesRef.current.add(id));
-        setFailedChunks((previous) => Object.fromEntries(
-          Object.entries(previous).filter(([, chunk]) => !chunk.lineIds.every((id) => selected.has(id))),
-        ));
-        setFailedRebuild((previous) => previous?.lineIds.every((id) => selected.has(id)) ? null : previous);
+        while (!signal.aborted) {
+          const byId = new Map(linesRef.current.map((line) => [line.id, line.text]));
+          const lines = lineIds.map((id) => byId.get(id)!);
+          const openCard = cardsRef.current.find(({ id }) => id === openCardIdRef.current);
+          const handled = [...manual.values()].filter((card) => overlaps(card.lineIds));
+          if (openCard && !manual.has(openCard.id) && overlaps(openCard.lineIds)) handled.push(openCard);
+          const handledIds = new Set(handled.map(({ id }) => id));
+          const keep = (card: BoardCard) => manual.has(card.id) || card.id === openCard?.id || !overlaps(card.lineIds);
+          const retained = cardsRef.current.filter(keep).slice(-5000);
+          const res = await analyzeChunk({
+            mode: "rebuild",
+            lines,
+            recentCards: retained.map(({ id, text }) => ({ id, text })),
+            manuallyHandled: handled.map(({ text, source }) => ({ text, source })),
+          }, signal);
+          if (signal.aborted) return;
+          // 分析中に操作を始めた付箋も、再構築の指示に渡す。
+          const wasOmitted = (card: BoardCard) => overlaps(card.lineIds) && !handledIds.has(card.id);
+          if ([...manual.values()].some(wasOmitted) ||
+              cardsRef.current.some((card) => card.id === openCardIdRef.current && wasOmitted(card))) continue;
+
+          const generated = associateCards(res.cards, lineIds).filter((card) =>
+            !handled.some((prior) => prior.text === card.text && (prior.order === card.order || prior.source === card.source)),
+          );
+          const kept = cardsRef.current.filter(keep);
+          const keptIds = new Set(kept.map(({ id }) => id));
+          const staleIds = new Set(retained.filter((card) => !kept.includes(card)).map(({ id }) => id));
+          updateCards([...kept, ...generated]);
+          updateLinks([
+            ...linksRef.current.filter((link) => keptIds.has(link.from) && keptIds.has(link.to)),
+            ...res.links.filter(({ from, to }) => !staleIds.has(from) && !staleIds.has(to)),
+          ]);
+          lineIds.forEach((id) => rebuiltLinesRef.current.add(id));
+          setFailedChunks((previous) => Object.fromEntries(
+            Object.entries(previous).filter(([, chunk]) => !chunk.lineIds.every((id) => selected.has(id))),
+          ));
+          setFailedRebuild((previous) => previous?.lineIds.every((id) => selected.has(id)) ? null : previous);
+          return;
+        }
       } catch (e) {
         if (signal.aborted) return;
         setFailedRebuild({ lineIds, message: e instanceof Error ? e.message : String(e) });
       } finally {
-        if (!signal.aborted) setPending((n) => n - 1);
+        if (!signal.aborted) {
+          setPending((n) => n - 1);
+          setCardJobs((n) => n - 1);
+        }
       }
     });
+    queueRef.current = job;
+    rebuildBarrierRef.current = job;
   }, [updateCards, updateLinks]);
 
   /** 区切りをまたいで付箋が混ざらないよう、区切りごとに分けて作り直す */
@@ -459,8 +576,16 @@ function Workspace({ saved, onSave, onBusyChange }: {
 
   const openCardAction = useCallback((id: string, kind: CardAction["kind"]) => {
     const card = cardsRef.current.find((item) => item.id === id);
-    if (card) setCardAction({ card, kind });
+    if (card) {
+      openCardIdRef.current = id;
+      setCardAction({ card, kind });
+    }
   }, []);
+
+  const closeCardAction = () => {
+    openCardIdRef.current = null;
+    setCardAction(null);
+  };
 
   /** 手を加えた付箋は、録音後の再構築でAIに作り直されないようにする */
   const markManual = useCallback((ids: string[]) => {
@@ -478,6 +603,7 @@ function Workspace({ saved, onSave, onBusyChange }: {
 
   /** 矢印を保存する（type が null なら削除）。手で直した矢印は確定（実線）にする */
   const saveLink = (action: LinkAction, from: string, to: string, type: RelationType | null) => {
+    manualLinkPairsRef.current.add(linkPair(from, to));
     const others = linksRef.current.filter((link) => !("id" in action) || link.id !== action.id);
     if (type) {
       // 同じ2枚の間の矢印は1本にまとめる
@@ -492,48 +618,73 @@ function Workspace({ saved, onSave, onBusyChange }: {
     setLinkAction(null);
   };
 
-  const applyCardAction = (action: CardAction, text: string) => {
+  const reviewCardLinks = async (card: BoardCard, previousText: string) => {
     const signal = analysisScopeRef.current?.signal;
-    if (!signal || signal.aborted || cardActionPending.current) return;
-    cardActionPending.current = true;
-    setCardAction({ ...action, busy: true, error: undefined });
+    if (!signal || signal.aborted || !cardsRef.current.includes(card)) return;
+    const { id, text } = card;
+    const key = `card-${id}`;
+    clearRelationFailure(key);
+    const incident = linksRef.current.filter((link) => link.from === id || link.to === id);
+    const neighborIds = new Set(incident.map((link) => link.from === id ? link.to : link.from));
+    const neighbors = cardsRef.current.filter((item) => neighborIds.has(item.id));
+    if (!neighbors.length) return;
+
     setPending((n) => n + 1);
-    queueRef.current = queueRef.current.then(async () => {
-      if (signal.aborted) return;
-      try {
-        const id = action.card.id;
-        const card = cardsRef.current.find((item) => item.id === id);
-        if (!card) throw new Error("再構築で付箋が入れ替わりました。ボードから選び直してください。");
-        if (action.kind === "edit" && (!text || text.length > MAX_CARD_TEXT_LENGTH)) {
-          throw new Error(`付箋の内容を1〜${MAX_CARD_TEXT_LENGTH}文字で入力してください。`);
-        }
-        if (action.kind === "edit" && text === card.text) {
-          setCardAction(null);
-          return;
-        }
-        const incident = linksRef.current.filter((link) => link.from === id || link.to === id);
-        const neighborIds = new Set(incident.map((link) => link.from === id ? link.to : link.from));
-        const neighbors = cardsRef.current.filter((item) => neighborIds.has(item.id))
-          .map(({ id, text }) => ({ id, text }));
-        const updated = action.kind === "edit" && neighbors.length
-          ? (await analyzeChunk({ mode: "review-links", card: { id, text }, previousText: card.text, neighbors, links: incident }, signal)).links
-          : [];
-        if (signal.aborted) return;
-        if (!manualCardsRef.current.has(id)) manualCardsRef.current.set(id, card);
-        updateCards(action.kind === "delete"
-          ? cardsRef.current.filter((item) => item.id !== id)
-          : cardsRef.current.map((item) => item.id === id ? { ...item, text } : item));
-        updateLinks([...linksRef.current.filter((link) => link.from !== id && link.to !== id), ...updated]);
-        setCardAction(null);
-      } catch (e) {
-        if (!signal.aborted) {
-          setCardAction({ ...action, busy: false, error: e instanceof Error ? e.message : String(e) });
-        }
-      } finally {
-        cardActionPending.current = false;
-        if (!signal.aborted) setPending((n) => n - 1);
+    try {
+      const { links } = await analyzeChunk({
+        mode: "review-links", card: { id, text }, previousText,
+        neighbors: neighbors.map(({ id, text }) => ({ id, text })), links: incident,
+      }, signal);
+      if (signal.aborted || !cardsRef.current.includes(card)) return;
+      const currentLinks = linksRef.current;
+      const replaceable = new Set<string>();
+      for (const neighbor of neighbors) {
+        if (!cardsRef.current.includes(neighbor)) continue;
+        const pair = linkPair(id, neighbor.id);
+        const before = incident.filter(({ from, to }) => linkPair(from, to) === pair);
+        const current = currentLinks.filter(({ from, to }) => linkPair(from, to) === pair);
+        if (before.length === current.length && before.every((link) => current.includes(link))) replaceable.add(pair);
       }
-    });
+      updateLinks([
+        ...currentLinks.filter(({ from, to }) => !replaceable.has(linkPair(from, to))),
+        ...links.filter(({ from, to }) => replaceable.has(linkPair(from, to))),
+      ]);
+    } catch {
+      if (!signal.aborted && cardsRef.current.includes(card)) {
+        setFailedRelations((previous) => ({ ...previous, [key]: {
+          cardIds: [id],
+          message: "編集した付箋の矢印を見直せませんでした。",
+          retry: () => void reviewCardLinks(card, previousText),
+        } }));
+      }
+    } finally {
+      if (!signal.aborted) setPending((n) => n - 1);
+    }
+  };
+
+  const applyCardAction = (action: CardAction, text: string) => {
+    const id = action.card.id;
+    const card = cardsRef.current.find((item) => item.id === id);
+    if (!card) {
+      setCardAction({ ...action, error: "再構築で付箋が入れ替わりました。ボードから選び直してください。" });
+      return;
+    }
+    if (action.kind === "edit" && (!text || text.length > MAX_CARD_TEXT_LENGTH)) {
+      setCardAction({ ...action, error: `付箋の内容を1〜${MAX_CARD_TEXT_LENGTH}文字で入力してください。` });
+      return;
+    }
+    closeCardAction();
+    if (action.kind === "edit" && text === card.text) return;
+    markManual([id]);
+    if (action.kind === "delete") {
+      clearRelationFailure(`card-${id}`);
+      updateCards(cardsRef.current.filter((item) => item.id !== id));
+      updateLinks(linksRef.current);
+      return;
+    }
+    const edited = { ...card, text };
+    updateCards(cardsRef.current.map((item) => item.id === id ? edited : item));
+    void reviewCardLinks(edited, card.text);
   };
 
   const reviewSuggestion = (id: string, apply: boolean) => {
@@ -555,7 +706,7 @@ function Workspace({ saved, onSave, onBusyChange }: {
       micLineIdsRef.current.push(...ids);
       sessionRef.current?.lineIds.push(...ids);
     },
-    onChunk: (text, sentences) => void handleChunk(text, micLineIdsRef.current.splice(0, sentences.length)),
+    onChunk: (text, sentences) => void handleChunk(text, micLineIdsRef.current.splice(0, sentences.length), true),
     onFinish: () => {
       const session = sessionRef.current;
       sessionRef.current = null;
@@ -675,8 +826,8 @@ function Workspace({ saved, onSave, onBusyChange }: {
 
   const interim = speech.interim;
   // 付箋を作っている途中か：文字起こしが始まった（話している途中の文が出た）ところから、
-  // 文がAIに送られて付箋になるまで（付箋の編集・削除の処理は除く）
-  const generating = (recording && (interim !== "" || speech.queued > 0)) || pending - (cardAction?.busy ? 1 : 0) > 0;
+  // 文がAIに送られて付箋になるまで（編集した付箋の矢印の見直しなど、付箋を作らない処理は除く）
+  const generating = (recording && (interim !== "" || speech.queued > 0)) || cardJobs > 0;
   const error = speech.error ?? mic.error ?? apiError;
   const failedFileChunks = typeof fileStatus === "object" && fileStatus
     ? fileStatus.failedIds.filter((id) => failedChunks[id]).length
@@ -796,6 +947,13 @@ function Workspace({ saved, onSave, onBusyChange }: {
         )}
       </div>
       {error && <p className="bg-red-100 px-4 py-2 text-sm text-red-800">{error}</p>}
+      {Object.entries(failedRelations).map(([key, failure]) =>
+        failure.cardIds.some((id) => cards.some((card) => card.id === id)) && (
+          <div key={key} role="status" className="flex items-center gap-3 bg-amber-100 px-4 py-2 text-sm text-amber-900">
+            {failure.message}
+            <button type="button" className="rounded border px-2 py-1" onClick={failure.retry}>再試行</button>
+          </div>
+        ))}
       {failedRebuild && (
         <div className="flex items-center gap-3 bg-amber-100 px-4 py-2 text-sm text-amber-900">
           付箋の再構築に失敗しました。{failedRebuild.message}
@@ -909,7 +1067,7 @@ function Workspace({ saved, onSave, onBusyChange }: {
                       <button
                         type="button"
                         disabled={failed.retrying}
-                        onClick={() => void handleChunk(failed.text, failed.lineIds, true)}
+                        onClick={() => void handleChunk(failed.text, failed.lineIds, failed.mic, true)}
                         className="mt-1 block rounded border border-amber-600 px-2 py-1 text-xs disabled:opacity-50"
                       >
                         {failed.retrying ? "再分析中…" : "分析に失敗した区間を再分析"}
@@ -960,7 +1118,7 @@ function Workspace({ saved, onSave, onBusyChange }: {
         <CardActionDialog
           key={cardAction.card.id}
           action={cardAction}
-          onCancel={() => setCardAction(null)}
+          onCancel={closeCardAction}
           onSubmit={(text) => applyCardAction(cardAction, text)}
         />
       )}
@@ -1004,7 +1162,7 @@ function CardActionDialog({
     <dialog
       ref={ref}
       aria-labelledby="card-action-title"
-      onCancel={(e) => { e.preventDefault(); if (!action.busy) onCancel(); }}
+      onCancel={(e) => { e.preventDefault(); onCancel(); }}
       className="m-auto w-11/12 max-w-md rounded-lg border border-gray-300 bg-white p-5 text-gray-900 shadow-xl backdrop:bg-black/40 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
     >
       <form onSubmit={(e) => {
@@ -1015,7 +1173,7 @@ function CardActionDialog({
         {editing ? (
           <textarea
             name="text" aria-label="付箋の内容" defaultValue={action.card.text}
-            required maxLength={MAX_CARD_TEXT_LENGTH} rows={4} readOnly={action.busy}
+            required maxLength={MAX_CARD_TEXT_LENGTH} rows={4}
             className="w-full rounded border border-gray-400 p-2"
           />
         ) : (
@@ -1023,11 +1181,11 @@ function CardActionDialog({
         )}
         {action.error && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{action.error}</p>}
         <div className="flex justify-end gap-2">
-          <button type="button" onClick={onCancel} disabled={action.busy} className="rounded border px-3 py-1.5 disabled:opacity-50">
+          <button type="button" onClick={onCancel} className="rounded border px-3 py-1.5">
             キャンセル
           </button>
-          <button type="submit" disabled={action.busy} className={`rounded px-3 py-1.5 text-white disabled:opacity-50 ${editing ? "bg-blue-700" : "bg-red-700"}`}>
-            {action.busy ? "処理中…" : editing ? "保存" : "削除"}
+          <button type="submit" className={`rounded px-3 py-1.5 text-white ${editing ? "bg-blue-700" : "bg-red-700"}`}>
+            {editing ? "保存" : "削除"}
           </button>
         </div>
       </form>
