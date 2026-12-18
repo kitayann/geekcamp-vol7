@@ -10,6 +10,7 @@ import { splitAnalyzeLine } from "@/lib/api";
  * - Chromeのマイクで日本語をリアルタイムに文字起こしする
  * - 確定した文をためておき、話の切れ目（数秒の間）か、文が数個たまったら onChunk に渡す
  * - それでも送られないまま chunkMs たったら、念のため送る
+ * - 録音を始めて最初の1文だけは、待たずにすぐ送る（最初の付箋を早く出すため）
  * - Chromeは無音が続くと勝手に止まるので、録音中なら自動で再開する
  * - 勝手に止まったときや停止したときに、確定していない途中の文も取りこぼさずに残す
  *
@@ -75,7 +76,7 @@ type Options = {
   onFinish?: () => void;
 };
 
-export function useSpeech({ chunkMs = 30_000, onChunk, onLine, onFinish }: Options) {
+export function useSpeech({ chunkMs = 10_000, onChunk, onLine, onFinish }: Options) {
   const supported = useSyncExternalStore(
     noopSubscribe,
     () => getRecognitionCtor() !== null,
@@ -85,6 +86,7 @@ export function useSpeech({ chunkMs = 30_000, onChunk, onLine, onFinish }: Optio
   const [interim, setInterim] = useState(""); // 話している途中の文
   const [lines, setLines] = useState<string[]>([]); // 確定した文
   const [error, setError] = useState<string | null>(null);
+  const [queued, setQueued] = useState(0); // 確定したが、まだ送っていない文の数（「作成中」の表示に使う）
   /** どこまで動いているか（うまく文字起こしされないときの切り分け用） */
   const [status, setStatus] = useState<"idle" | "starting" | "started" | "audio" | "speech" | "retrying">("idle");
 
@@ -92,6 +94,7 @@ export function useSpeech({ chunkMs = 30_000, onChunk, onLine, onFinish }: Optio
   const wantListeningRef = useRef(false);
   const bufferRef = useRef("");
   const bufferLinesRef = useRef<string[]>([]);
+  const sentAnyRef = useRef(false); // この録音で、もう1度でも送ったか
   const interimRef = useRef(""); // まだ確定していない途中の文（止まったときに拾う）
   const headRef = useRef(""); // 次の文の頭につなぐ短い切れ端（話が途切れたら、それだけで1文にする）
   const speakingRef = useRef(false);
@@ -115,7 +118,10 @@ export function useSpeech({ chunkMs = 30_000, onChunk, onLine, onFinish }: Optio
     const sentences = bufferLinesRef.current;
     bufferRef.current = "";
     bufferLinesRef.current = [];
-    if (text) onChunkRef.current(text, sentences);
+    setQueued(0);
+    if (!text) return;
+    sentAnyRef.current = true;
+    onChunkRef.current(text, sentences);
   }, []);
 
   /** 1文として記録して、送る分にためる */
@@ -123,9 +129,11 @@ export function useSpeech({ chunkMs = 30_000, onChunk, onLine, onFinish }: Optio
     for (const text of splitAnalyzeLine(sentence)) {
       bufferRef.current += END_MARK.test(text) ? text : `${text}。`;
       bufferLinesRef.current.push(text);
+      setQueued(bufferLinesRef.current.length);
       setLines((prev) => [...prev, text]);
       onLineRef.current?.(text);
-      if (bufferLinesRef.current.length >= MAX_SENTENCES) send();
+      // 最初の1文はすぐ送り、そのあとは数文ずつまとめて送る
+      if (!sentAnyRef.current || bufferLinesRef.current.length >= MAX_SENTENCES) send();
     }
   }, [send]);
 
@@ -197,6 +205,7 @@ export function useSpeech({ chunkMs = 30_000, onChunk, onLine, onFinish }: Optio
       return false;
     }
     const rec = new Ctor();
+    sentAnyRef.current = false;
     rec.lang = "ja-JP";
     rec.continuous = true;
     rec.interimResults = true;
@@ -303,12 +312,13 @@ export function useSpeech({ chunkMs = 30_000, onChunk, onLine, onFinish }: Optio
     }
   }, [finish]);
 
-  // 録音中は chunkMs ごとに区切って送る
+  // 話し続けて切れ目が来なくても、chunkMs ごとに送る
+  // 文の頭につなぐ短い切れ端（「その結果」など）は、次の文とつなげたいので送らずに残す
   useEffect(() => {
     if (!listening) return;
-    const id = setInterval(flush, chunkMs);
+    const id = setInterval(send, chunkMs);
     return () => clearInterval(id);
-  }, [listening, chunkMs, flush]);
+  }, [listening, chunkMs, send]);
 
   // 画面を離れたら止める
   useEffect(() => {
@@ -331,5 +341,5 @@ export function useSpeech({ chunkMs = 30_000, onChunk, onLine, onFinish }: Optio
     };
   }, []);
 
-  return { supported, listening, status, interim, lines, error, start, stop, flush };
+  return { supported, listening, status, interim, lines, error, queued, start, stop, flush };
 }
