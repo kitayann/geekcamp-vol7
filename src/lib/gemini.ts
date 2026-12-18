@@ -222,12 +222,15 @@ function toResponse(raw: z.infer<typeof GeminiAnalysis>, req: AnalyzeRequest): A
   raw.cards.forEach((c, i) => {
     const text = c.text.trim();
     if (!text || idMap.has(c.id)) return;
-    const indexes = [...new Set(c.sourceLineIndexes)].sort((a, b) => a - b);
-    if (!indexes.length || indexes.some((index) => index < 0 || index >= lines.length)) return;
+    // 番号が範囲外でも付箋ごと捨てず、正しい番号だけ残す。
+    // 1つも正しくなければ、関係ない文に結びつけず「元の発言がわからない付箋」にする（source は空）
+    const indexes = [...new Set(c.sourceLineIndexes)]
+      .filter((index) => index >= 0 && index < lines.length)
+      .sort((a, b) => a - b);
     const id = `${base}-${i}`;
     idMap.set(c.id, id);
     const source = indexes.map((index) => lines[index]).join("\n");
-    cards.push({ id, text, source, createdAt: now + i, sourceLineIndex: indexes[0] });
+    cards.push({ id, text, source, createdAt: now + i, ...(indexes.length ? { sourceLineIndex: indexes[0] } : {}) });
   });
 
   const known = new Set(req.recentCards.map((c) => c.id));

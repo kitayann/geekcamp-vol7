@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
   BaseEdge,
@@ -10,29 +10,48 @@ import {
   Panel,
   Position,
   ReactFlow,
+  getSmoothStepPath,
+  useConnection,
   useUpdateNodeInternals,
+  type Connection,
   type Edge,
   type EdgeProps,
   type Node,
   type NodeProps,
+  type OnNodesChange,
+  type XYPosition,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { RELATION_COLORS, RELATION_LABELS, RelationType, type Card, type Link } from "@/lib/schema";
 import { saveBoardImage } from "./exportImage";
+import { NOTE_COLOR_KEYS, NOTE_COLORS, NOTE_TEXT, useDefaultNoteColor, type NoteColor } from "./noteColors";
 
-const CARD_WIDTH = 220;
+/** 付箋は正方形。文字が多いときだけ縦にのびる */
+const CARD_WIDTH = 124;
+const NOTE_PADDING = 12;
+const NOTE_LINE = 19;
+const NOTE_CHARS_PER_LINE = 8;
+const CURL = 16;
 const COLUMN_GAP = 58;
-const ROW_GAP = 46;
+const ROW_GAP = 50; // テープが上に少しはみ出すぶん、少し広め
 const BOARD_MARGIN = 24;
-const cardHeight = (text: string) => 18 + text.split("\n").reduce(
-  (height, line) => height + Math.max(1, Math.ceil(line.length / 12)) * 21, 0,
-);
+const cardHeight = (text: string) => Math.max(CARD_WIDTH, NOTE_PADDING * 2 + 6 + text.split("\n").reduce(
+  (height, line) => height + Math.max(1, Math.ceil(line.length / NOTE_CHARS_PER_LINE)) * NOTE_LINE, 0,
+));
 
 type Port = { id: string; side: Position; offset: number; type: "source" | "target" };
 type ManageCard = (id: string, kind: "edit" | "delete") => void;
-type CardNode = Node<{ text: string; source: string; ports: Port[]; onManageCard: ManageCard }, "card">;
+type SetCardColor = (id: string, color: NoteColor) => void;
+type CardNode = Node<{
+  text: string;
+  source: string;
+  ports: Port[];
+  color: NoteColor;
+  onManageCard: ManageCard;
+  onColor: SetCardColor;
+}, "card">;
 type RelationEdge = Edge<{
-  route: "horizontal" | "vertical" | "diagonal";
+  route: "horizontal" | "vertical" | "diagonal" | "free";
   bend?: { startY: number; endY: number; gutter?: number };
 }, "relation">;
 
@@ -153,7 +172,14 @@ function packRows(rows: Card[][], links: Link[], columns: number) {
   return [...packed, ...band];
 }
 
-function buildGraph(cards: Card[], links: Link[], columns: number, onManageCard: ManageCard) {
+/** 手で動かした付箋の位置（付箋ID → 位置）。動かした付箋につながる矢印は、位置関係から向きを決めて引く */
+type ManualPositions = Record<string, XYPosition>;
+
+type NoteLook = { colors: Record<string, NoteColor>; fallback: NoteColor; onColor: SetCardColor };
+
+function buildGraph(
+  cards: Card[], links: Link[], columns: number, onManageCard: ManageCard, manual: ManualPositions, look: NoteLook,
+) {
   const cardIds = new Set(cards.map(({ id }) => id));
   const validLinks = links.filter(({ from, to }) => from !== to && cardIds.has(from) && cardIds.has(to));
   const rows = packRows(layout(cards, validLinks, columns), validLinks, columns);
@@ -169,8 +195,15 @@ function buildGraph(cards: Card[], links: Link[], columns: number, onManageCard:
         id: card.id,
         type: "card",
         className: "[&:has([data-card-actions-open])]:z-10!",
-        position: { x: column * (CARD_WIDTH + COLUMN_GAP), y },
-        data: { text: card.text, source: card.source, ports: [], onManageCard },
+        position: manual[card.id] ?? { x: column * (CARD_WIDTH + COLUMN_GAP), y },
+        data: {
+          text: card.text,
+          source: card.source,
+          ports: [],
+          color: look.colors[card.id] ?? look.fallback,
+          onManageCard,
+          onColor: look.onColor,
+        },
       });
       height = Math.max(height, cardHeight(card.text));
     });
@@ -187,9 +220,51 @@ function buildGraph(cards: Card[], links: Link[], columns: number, onManageCard:
   }
 
   const edges: RelationEdge[] = [];
+  const heights = new Map(cards.map((card) => [card.id, cardHeight(card.text)]));
+  const center = (id: string) => {
+    const { x, y: top } = nodes.get(id)!.position;
+    return { x: x + CARD_WIDTH / 2, y: top + heights.get(id)! / 2 };
+  };
   for (const link of validLinks) {
     const from = positions.get(link.from)!;
     const to = positions.get(link.to)!;
+    const color = RELATION_COLORS[link.type];
+    const marker = { type: MarkerType.ArrowClosed, color };
+    const sourceHandle = `${link.id}-source`;
+    const targetHandle = `${link.id}-target`;
+    const edge = {
+      id: link.id,
+      source: link.from,
+      target: link.to,
+      sourceHandle,
+      targetHandle,
+      type: "relation" as const,
+      className: "cursor-pointer",
+      interactionWidth: 18,
+      label: RELATION_LABELS[link.type],
+      labelStyle: { fill: color, fontWeight: 700, fontSize: 11 },
+      labelBgStyle: { fill: "#ffffff", stroke: color, strokeOpacity: 0.35, strokeWidth: 1 },
+      labelBgPadding: [7, 3] as [number, number],
+      labelBgBorderRadius: 999,
+      style: { stroke: color, strokeWidth: 2, strokeDasharray: link.status === "proposed" ? "6 5" : undefined },
+      markerStart: link.type === "contrast" ? marker : undefined,
+      markerEnd: marker,
+    };
+
+    if (manual[link.from] || manual[link.to]) {
+      // 手で動かした付箋：中心どうしの位置関係で、出る辺と入る辺を決める
+      const a = center(link.from);
+      const b = center(link.to);
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const sideways = Math.abs(dx) * 0.6 > Math.abs(dy);
+      const sourceSide = sideways ? (dx > 0 ? Position.Right : Position.Left) : (dy > 0 ? Position.Bottom : Position.Top);
+      const targetSide = sideways ? (dx > 0 ? Position.Left : Position.Right) : (dy > 0 ? Position.Top : Position.Bottom);
+      nodes.get(link.from)?.data.ports.push({ id: sourceHandle, side: sourceSide, offset: 0, type: "source" });
+      nodes.get(link.to)?.data.ports.push({ id: targetHandle, side: targetSide, offset: 0, type: "target" });
+      edges.push({ ...edge, data: { route: "free" } });
+      continue;
+    }
 
     const rowDistance = Math.abs(from.row - to.row);
     const horizontal = rowDistance === 0 && Math.abs(from.column - to.column) === 1;
@@ -230,27 +305,9 @@ function buildGraph(cards: Card[], links: Link[], columns: number, onManageCard:
       }
     }
 
-    const sourceHandle = `${link.id}-source`;
-    const targetHandle = `${link.id}-target`;
     nodes.get(link.from)?.data.ports.push({ id: sourceHandle, side: sourceSide, offset: 0, type: "source" });
     nodes.get(link.to)?.data.ports.push({ id: targetHandle, side: targetSide, offset: 0, type: "target" });
-    const color = RELATION_COLORS[link.type];
-    const marker = { type: MarkerType.ArrowClosed, color };
-    edges.push({
-      id: link.id,
-      source: link.from,
-      target: link.to,
-      sourceHandle,
-      targetHandle,
-      type: "relation",
-      data: { route, bend },
-      label: RELATION_LABELS[link.type],
-      labelStyle: { fill: color, fontWeight: 700 },
-      labelBgStyle: { fill: "#ffffff", fillOpacity: 0.9 },
-      style: { stroke: color, strokeWidth: 2, strokeDasharray: link.status === "proposed" ? "6 5" : undefined },
-      markerStart: link.type === "contrast" ? marker : undefined,
-      markerEnd: marker,
-    });
+    edges.push({ ...edge, data: { route, bend } });
   }
 
   for (const node of nodes.values()) {
@@ -265,22 +322,53 @@ function buildGraph(cards: Card[], links: Link[], columns: number, onManageCard:
   return { nodes: [...nodes.values()], edges };
 }
 
+/** 折れ線の角を丸めたパスにする（角の大きさは前後の線の長さに合わせて小さくする） */
+function roundedPath(points: { x: number; y: number }[], radius = 10) {
+  const clean = points.filter((p, i) => i === 0 || p.x !== points[i - 1].x || p.y !== points[i - 1].y);
+  let d = `M ${clean[0].x} ${clean[0].y}`;
+  for (let i = 1; i < clean.length - 1; i++) {
+    const [prev, corner, next] = [clean[i - 1], clean[i], clean[i + 1]];
+    const r = Math.min(radius, Math.hypot(corner.x - prev.x, corner.y - prev.y) / 2, Math.hypot(next.x - corner.x, next.y - corner.y) / 2);
+    const toward = (from: typeof corner, to: typeof corner) => {
+      const length = Math.hypot(to.x - from.x, to.y - from.y) || 1;
+      return { x: from.x + ((to.x - from.x) / length) * r, y: from.y + ((to.y - from.y) / length) * r };
+    };
+    const a = toward(corner, prev);
+    const b = toward(corner, next);
+    d += ` L ${a.x} ${a.y} Q ${corner.x} ${corner.y} ${b.x} ${b.y}`;
+  }
+  const last = clean.at(-1)!;
+  return `${d} L ${last.x} ${last.y}`;
+}
+
 function RelationEdgeView({
-  id, data, sourceX, sourceY, targetX, targetY, markerStart, markerEnd, style, label, labelStyle, labelBgStyle,
+  id, data, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition,
+  markerStart, markerEnd, style, label, labelStyle, labelBgStyle, labelBgPadding, labelBgBorderRadius, interactionWidth,
 }: EdgeProps<RelationEdge>) {
   let path = `M ${sourceX} ${sourceY} L ${targetX} ${targetY}`;
   let labelX = (sourceX + targetX) / 2;
   let labelY = (sourceY + targetY) / 2;
-  if (data?.route === "horizontal" && sourceY !== targetY) {
-    path = `M ${sourceX} ${sourceY} H ${labelX} V ${targetY} H ${targetX}`;
+  if (data?.route === "free") {
+    [path, labelX, labelY] = getSmoothStepPath({
+      sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition, borderRadius: 10, offset: 16,
+    });
+  } else if (data?.route === "horizontal" && sourceY !== targetY) {
+    path = roundedPath([
+      { x: sourceX, y: sourceY }, { x: labelX, y: sourceY }, { x: labelX, y: targetY }, { x: targetX, y: targetY },
+    ]);
   } else if (data?.route === "vertical") {
     const { gutter, startY = labelY, endY = startY } = data.bend ?? {};
     if (gutter !== undefined) {
-      path = `M ${sourceX} ${sourceY} V ${startY} H ${gutter} V ${endY} H ${targetX} V ${targetY}`;
+      path = roundedPath([
+        { x: sourceX, y: sourceY }, { x: sourceX, y: startY }, { x: gutter, y: startY },
+        { x: gutter, y: endY }, { x: targetX, y: endY }, { x: targetX, y: targetY },
+      ]);
       labelX = gutter;
       labelY = (startY + endY) / 2;
     } else {
-      path = `M ${sourceX} ${sourceY} V ${startY} H ${targetX} V ${targetY}`;
+      path = roundedPath([
+        { x: sourceX, y: sourceY }, { x: sourceX, y: startY }, { x: targetX, y: startY }, { x: targetX, y: targetY },
+      ]);
       labelY = startY;
     }
   }
@@ -292,9 +380,19 @@ function RelationEdgeView({
       data-label-y={labelY}
       data-arrow-start={markerStart ? "" : undefined}
     >
-      <BaseEdge {...{ id, path, labelX, labelY, markerStart, markerEnd, style, label, labelStyle, labelBgStyle }} />
+      <BaseEdge {...{
+        id, path, labelX, labelY, markerStart, markerEnd, style, label, labelStyle, labelBgStyle,
+        labelBgPadding, labelBgBorderRadius, interactionWidth,
+      }} />
     </g>
   );
+}
+
+/** 付箋ごとに少しだけ傾ける（IDから決めるので、描き直しても同じ角度） */
+function tiltOf(id: string) {
+  let hash = 0;
+  for (const char of id) hash = (hash * 31 + char.charCodeAt(0)) | 0;
+  return ((Math.abs(hash) % 5) - 2) * 0.35;
 }
 
 function CardNodeView({ id, data }: NodeProps<CardNode>) {
@@ -302,6 +400,8 @@ function CardNodeView({ id, data }: NodeProps<CardNode>) {
   const actionsRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [actionsOpen, setActionsOpen] = useState(false);
+  // 矢印をドラッグ中なら、つなぎ始めた付箋のID（それ以外の付箋は全体が受け口になる）
+  const connectingFrom = useConnection((connection) => connection.inProgress ? connection.fromNode.id : null);
   useEffect(() => updateNodeInternals(id), [data.ports, id, updateNodeInternals]);
 
   useEffect(() => {
@@ -319,18 +419,58 @@ function CardNodeView({ id, data }: NodeProps<CardNode>) {
     data.onManageCard(id, kind);
   }
 
+  const color = NOTE_COLORS[data.color];
+  const height = cardHeight(data.text);
   return (
     <div
       data-image-card
-      className="group/card relative rounded border border-[#e6c84a] bg-[#ffe878] py-2 pr-8 pl-3 text-left text-sm leading-[21px] text-[#2b2310] shadow-sm wrap-anywhere"
-      style={{ width: CARD_WIDTH }}
+      data-paper={color.paper}
+      data-tape={color.tape}
+      data-curl={color.curl}
+      data-curl-size={CURL}
+      className={`group/card relative font-card text-[13px] leading-[19px] font-medium wrap-anywhere
+        animate-[card-in_0.35s_ease-out] [transform:rotate(var(--card-tilt))] transition-transform duration-150
+        in-[.dragging]:[transform:rotate(2deg)_scale(1.03)]`}
+      style={{ width: CARD_WIDTH, height, color: NOTE_TEXT, "--card-tilt": `${tiltOf(id)}deg` } as React.CSSProperties}
       onMouseLeave={() => setActionsOpen(false)}
+      // 出てくるときの動きの途中で測った矢印の位置を、動き終わってから測り直す
+      onAnimationEnd={() => updateNodeInternals(id)}
     >
-      <p data-image-card-text title={data.source} className="whitespace-pre-wrap">{data.text}</p>
+      {/* 紙：右下の角を切り落とし、そこにめくれた角を重ねる */}
+      <div aria-hidden
+        className={`absolute inset-0 transition-[filter] duration-150
+          [filter:drop-shadow(0_1px_1px_rgba(60,40,0,0.12))_drop-shadow(0_6px_10px_rgba(60,40,0,0.16))]
+          group-hover/card:[filter:drop-shadow(0_2px_2px_rgba(60,40,0,0.14))_drop-shadow(0_12px_18px_rgba(60,40,0,0.22))]
+          in-[.dragging]:[filter:drop-shadow(0_4px_4px_rgba(60,40,0,0.16))_drop-shadow(0_18px_26px_rgba(60,40,0,0.28))]`}
+      >
+        <div className="size-full rounded-[3px]" style={{
+          background: color.paper,
+          clipPath: `polygon(0 0, 100% 0, 100% calc(100% - ${CURL}px), calc(100% - ${CURL}px) 100%, 0 100%)`,
+        }} />
+        <div className="absolute right-0 bottom-0" style={{
+          width: CURL, height: CURL,
+          background: `linear-gradient(135deg, ${color.curl} 40%, color-mix(in srgb, ${color.curl} 80%, #000) 100%)`,
+          clipPath: "polygon(0 0, 100% 0, 0 100%)",
+          borderTopLeftRadius: 4,
+        }} />
+      </div>
+      {/* 上に貼ったテープ（矢印の先とかぶらないよう、少し左に寄せる） */}
+      <span data-image-tape aria-hidden
+        className="pointer-events-none absolute -top-1.5 left-[12%] h-[14px] w-8 -rotate-3 opacity-90"
+        style={{ background: color.tape }} />
+      <p
+        data-image-card-text
+        title={`${data.source || "（元の発言はわかりません）"}\n\n（ダブルクリックで編集・ドラッグで移動）`}
+        className="relative flex size-full items-center justify-center text-center whitespace-pre-wrap"
+        style={{ padding: `${NOTE_PADDING + 2}px ${NOTE_PADDING - 2}px ${NOTE_PADDING}px` }}
+        onDoubleClick={() => data.onManageCard(id, "edit")}
+      >
+        {data.text}
+      </p>
       <div
         ref={actionsRef}
         data-card-actions-open={actionsOpen ? "" : undefined}
-        className="nodrag nopan absolute top-1 right-1"
+        className="nodrag nopan absolute top-1 right-1 font-sans"
         onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setActionsOpen(false); }}
         onKeyDown={(event) => {
           if (event.key === "Escape" && actionsOpen) {
@@ -346,20 +486,24 @@ function CardNodeView({ id, data }: NodeProps<CardNode>) {
           aria-label="付箋の操作"
           aria-expanded={actionsOpen}
           onClick={() => setActionsOpen(!actionsOpen)}
-          className={`flex size-6 items-center justify-center rounded text-lg leading-none hover:bg-[#f5d74e]
+          className={`flex size-6 items-center justify-center rounded-full text-lg leading-none hover:bg-black/10
             focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover/card:pointer-events-auto group-hover/card:opacity-100
             ${actionsOpen ? "" : "pointer-events-none opacity-0"}`}
         >
           <span aria-hidden>⋮</span>
         </button>
         {actionsOpen && (
-          <div className="absolute top-full right-0 z-10 min-w-20 rounded border border-gray-200 bg-white p-1 text-xs text-gray-900 shadow-md">
+          <div className="absolute top-full right-0 z-10 w-36 rounded-lg border border-gray-200 bg-white p-1 text-xs text-gray-900 shadow-lg">
             <button type="button" className="block w-full rounded px-2 py-1 text-left hover:bg-gray-100 focus-visible:bg-gray-100" onClick={() => chooseAction("edit")}>
               編集
             </button>
             <button type="button" className="block w-full rounded px-2 py-1 text-left text-red-800 hover:bg-red-50 focus-visible:bg-red-50" onClick={() => chooseAction("delete")}>
               削除
             </button>
+            <div className="mt-1 border-t border-gray-100 px-2 pt-1.5 pb-1">
+              <p className="mb-1 text-[11px] text-gray-500">この付箋の色</p>
+              <ColorSwatches value={data.color} onChange={(next) => data.onColor(id, next)} />
+            </div>
           </div>
         )}
       </div>
@@ -377,15 +521,77 @@ function CardNodeView({ id, data }: NodeProps<CardNode>) {
           }}
         />
       ))}
+      {/* 右端の丸をドラッグして、別の付箋の上で離すと矢印をつなげる */}
+      <Handle
+        id={CONNECT_SOURCE}
+        type="source"
+        position={Position.Right}
+        title="ドラッグして別の付箋につなぐ"
+        aria-label="矢印をつなぐ"
+        className={`size-3.5! border-2! border-white! bg-gray-700! transition-opacity
+          ${connectingFrom ? "opacity-0" : "opacity-0 group-hover/card:opacity-100"}`}
+      />
+      <Handle
+        id={CONNECT_TARGET}
+        type="target"
+        position={Position.Left}
+        isConnectableStart={false}
+        style={{
+          inset: 0, width: "100%", height: "100%", transform: "none", borderRadius: 4, border: "none",
+          background: connectingFrom && connectingFrom !== id ? "rgba(31,111,235,0.12)" : "transparent",
+          pointerEvents: connectingFrom && connectingFrom !== id ? "all" : "none",
+        }}
+      />
     </div>
   );
 }
 
+function ColorSwatches({ value, onChange }: { value: NoteColor; onChange: (color: NoteColor) => void }) {
+  return (
+    <div className="flex gap-1.5" role="radiogroup" aria-label="付箋の色">
+      {NOTE_COLOR_KEYS.map((key) => (
+        <button
+          key={key}
+          type="button"
+          role="radio"
+          aria-checked={value === key}
+          aria-label={NOTE_COLORS[key].label}
+          title={NOTE_COLORS[key].label}
+          onClick={() => onChange(key)}
+          className={`size-5 rounded-full ring-offset-1 transition-transform hover:scale-110
+            ${value === key ? "ring-2 ring-gray-700" : "ring-1 ring-black/15"}`}
+          style={{ background: NOTE_COLORS[key].paper }}
+        />
+      ))}
+    </div>
+  );
+}
+
+const CONNECT_SOURCE = "connect-source";
+const CONNECT_TARGET = "connect-target";
 const nodeTypes = { card: CardNodeView };
 const edgeTypes = { relation: RelationEdgeView };
 
-export function Board({ cards, links, onManageCard }: { cards: Card[]; links: Link[]; onManageCard: ManageCard }) {
+export function Board({
+  cards, links, onManageCard, onSelectLink, onConnectCards, onMoveCard,
+}: {
+  cards: Card[];
+  links: Link[];
+  onManageCard: ManageCard;
+  /** 矢印をクリックしたとき（種類・向きの修正や削除） */
+  onSelectLink: (id: string) => void;
+  /** 付箋から付箋へ矢印をドラッグしてつないだとき */
+  onConnectCards: (from: string, to: string) => void;
+  /** 付箋を手で動かし終えたとき */
+  onMoveCard: (id: string) => void;
+}) {
   const boardRef = useRef<HTMLDivElement>(null);
+  const [manual, setManual] = useState<ManualPositions>({});
+  const [defaultColor, setDefaultColor] = useDefaultNoteColor();
+  const [cardColors, setCardColors] = useState<Record<string, NoteColor>>({});
+  const setCardColor = useCallback<SetCardColor>((id, color) => {
+    setCardColors((previous) => ({ ...previous, [id]: color }));
+  }, []);
   const [columns, setColumns] = useState(1);
   const [savingImage, setSavingImage] = useState(false);
   const [imageStatus, setImageStatus] = useState("");
@@ -400,8 +606,25 @@ export function Board({ cards, links, onManageCard }: { cards: Card[]; links: Li
     return () => observer.disconnect();
   }, []);
   const { nodes, edges } = useMemo(
-    () => buildGraph(cards, links, columns, onManageCard), [cards, links, columns, onManageCard],
+    () => buildGraph(cards, links, columns, onManageCard, manual, {
+      colors: cardColors, fallback: defaultColor, onColor: setCardColor,
+    }),
+    [cards, links, columns, onManageCard, manual, cardColors, defaultColor, setCardColor],
   );
+  const movedCount = cards.filter(({ id }) => manual[id]).length;
+
+  const onNodesChange: OnNodesChange<CardNode> = (changes) => {
+    const moves = changes.getByType("position").filter((change) => change.position);
+    if (!moves.length) return;
+    setManual((previous) => {
+      const next = { ...previous };
+      for (const { id, position } of moves) next[id] = position!;
+      return next;
+    });
+  };
+  const onConnect = ({ source, target }: Connection) => {
+    if (source && target && source !== target) onConnectCards(source, target);
+  };
 
   const downloadImage = async () => {
     if (!boardRef.current || savingImage) return;
@@ -417,25 +640,42 @@ export function Board({ cards, links, onManageCard }: { cards: Card[]; links: Li
     }
   };
   return (
-    <div ref={boardRef} className="h-full w-full">
+    <div ref={boardRef}
+      className="h-full w-full bg-[#f7f5ef] [--xy-background-pattern-color:rgba(120,110,90,0.30)] [--xy-background-color:transparent] dark:bg-[#1b1c21] dark:[--xy-background-pattern-color:rgba(255,255,255,0.13)]">
       <ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
-        nodesDraggable={false} deleteKeyCode={null} defaultViewport={{ x: BOARD_MARGIN, y: 64, zoom: 1 }}>
-        <Background />
+        onNodesChange={onNodesChange}
+        onNodeDragStop={(_, node) => onMoveCard(node.id)}
+        onConnect={onConnect}
+        isValidConnection={({ source, target }) => source !== target}
+        onEdgeClick={(_, edge) => onSelectLink(edge.id)}
+        connectionRadius={30}
+        deleteKeyCode={null} defaultViewport={{ x: BOARD_MARGIN, y: 64, zoom: 1 }}>
+        <Background gap={22} size={1.4} />
         <Controls showInteractive={false} />
         <Panel position="top-left" className="max-w-[90%]">
           <div className="flex flex-wrap items-center gap-2">
-            <ul className="flex flex-wrap gap-x-3 gap-y-1 rounded bg-white/90 px-3 py-2 text-xs text-gray-700 shadow">
+            <ul className="flex flex-wrap gap-x-3 gap-y-1 rounded-full bg-white/85 px-4 py-2 text-xs font-medium text-gray-700 shadow-sm ring-1 ring-black/5 backdrop-blur">
               {RelationType.options.map((type) => (
-                <li key={type} className="flex items-center gap-1" style={{ color: RELATION_COLORS[type] }}>
-                  <span aria-hidden>{type === "contrast" ? "↔" : "→"}</span>
+                <li key={type} className="flex items-center gap-1.5">
+                  <span aria-hidden className="size-2 rounded-full" style={{ background: RELATION_COLORS[type] }} />
                   {RELATION_LABELS[type]}
                 </li>
               ))}
             </ul>
+            <div className="flex items-center gap-2 rounded-full bg-white/85 py-1.5 pr-3 pl-3.5 text-xs font-medium text-gray-700 shadow-sm ring-1 ring-black/5 backdrop-blur">
+              付箋の色
+              <ColorSwatches value={defaultColor} onChange={(color) => { setDefaultColor(color); setCardColors({}); }} />
+            </div>
             <button type="button" disabled={!cards.length || savingImage} onClick={() => void downloadImage()}
-              className="rounded bg-white/90 px-3 py-2 text-xs font-medium text-gray-700 shadow disabled:opacity-50">
+              className="rounded-full bg-white/85 px-3.5 py-2 text-xs font-medium text-gray-700 shadow-sm ring-1 ring-black/5 backdrop-blur hover:bg-white disabled:opacity-50">
               {savingImage ? "保存中…" : "画像を保存"}
             </button>
+            {movedCount > 0 && (
+              <button type="button" onClick={() => setManual({})}
+                className="rounded-full bg-white/85 px-3.5 py-2 text-xs font-medium text-gray-700 shadow-sm ring-1 ring-black/5 backdrop-blur hover:bg-white">
+                自動で並べ直す
+              </button>
+            )}
           </div>
           <p role="status" className={imageStatus ? "mt-1 w-fit rounded bg-white/90 px-2 py-1 text-xs text-gray-700" : "sr-only"}>
             {imageStatus}
