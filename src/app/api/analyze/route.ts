@@ -1,9 +1,12 @@
-import { AnalyzeRequest, AnalyzeResponse, ReviewLinksRequest } from "@/lib/schema";
-import { mockAnalyze, mockReviewLinks } from "@/lib/mockAnalyze";
-import { analyzeWithGemini, geminiErrorMessage, getGemini, resolveReviewedLinks, reviewLinksWithGemini } from "@/lib/gemini";
+import { AnalyzeRequest, AnalyzeResponse, ConnectSectionsRequest, ReviewLinksRequest, analysisTimeoutMs } from "@/lib/schema";
+import { mockAnalyze, mockConnectSections, mockReviewLinks } from "@/lib/mockAnalyze";
+import {
+  analyzeWithGemini, connectSectionsWithGemini, geminiErrorMessage, getGemini,
+  resolveReviewedLinks, resolveSectionLinks, reviewLinksWithGemini,
+} from "@/lib/gemini";
 
 export const maxDuration = 60;
-const RequestBody = AnalyzeRequest.or(ReviewLinksRequest);
+const RequestBody = AnalyzeRequest.or(ReviewLinksRequest).or(ConnectSectionsRequest);
 
 /**
  * POST /api/analyze
@@ -30,18 +33,27 @@ export async function POST(request: Request) {
   }
 
   const ai = getGemini();
+  const input = parsed.data;
+  const timeout = AbortSignal.timeout(analysisTimeoutMs(input.mode));
+  const signal = AbortSignal.any([request.signal, timeout]);
   try {
-    const input = parsed.data;
     const headers = { "x-analyzer": ai ? "gemini" : "mock" };
     if (input.mode === "review-links") {
       const links = ai
-        ? await reviewLinksWithGemini(ai, input)
+        ? await reviewLinksWithGemini(ai, input, signal)
         : resolveReviewedLinks(input, mockReviewLinks(input));
       return Response.json(AnalyzeResponse.parse({ cards: [], links }), { headers });
     }
-    const result = ai ? await analyzeWithGemini(ai, input) : mockAnalyze(input);
+    if (input.mode === "connect-sections") {
+      const proposed = ai ? await connectSectionsWithGemini(ai, input, signal) : mockConnectSections(input);
+      return Response.json(AnalyzeResponse.parse({ cards: [], links: resolveSectionLinks(input, proposed) }), { headers });
+    }
+    const result = ai ? await analyzeWithGemini(ai, input, signal) : mockAnalyze(input);
     return Response.json(AnalyzeResponse.parse(result), { headers });
   } catch (e) {
+    if (timeout.aborted) {
+      return Response.json({ error: "AI分析が時間内に完了しませんでした。もう一度お試しください" }, { status: 504 });
+    }
     console.error("[analyze] Geminiの処理に失敗", e);
     return Response.json({ error: geminiErrorMessage(e, "AIの処理に失敗しました") }, { status: 502 });
   }

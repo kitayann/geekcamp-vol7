@@ -1,4 +1,4 @@
-import type { AnalyzeRequest, AnalyzeResponse, Card, Link, ReviewLinksRequest } from "./schema";
+import type { AnalyzeRequest, AnalyzeResponse, Card, ConnectSectionsRequest, Link, ReviewLinksRequest } from "./schema";
 
 /**
  * AIの代わりのダミー処理（GEMINI_API_KEY が無いときに使う）
@@ -62,4 +62,14 @@ export function mockReviewLinks(req: ReviewLinksRequest) {
     to: relation.newIsFrom ? neighbor.id : id,
     type: relation.type,
   }));
+}
+
+export function mockConnectSections({ sectionCards, before, after }: ConnectSectionsRequest) {
+  return [[before.at(-1), sectionCards[0]], [sectionCards.at(-1), after[0]]].flatMap(([earlier, later]) => {
+    if (!earlier || !later) return [];
+    const relation = guess(later.text);
+    if (!relation) return [];
+    const { type, newIsFrom } = relation;
+    return [{ from: newIsFrom ? later.id : earlier.id, to: newIsFrom ? earlier.id : later.id, type }];
+  });
 }
