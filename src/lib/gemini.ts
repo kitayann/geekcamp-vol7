@@ -30,23 +30,46 @@ import {
 const MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
 const FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || "gemini-3.8-flash";
 
-/** 一時的なエラーかどうか（待てば通る可能性がある） */
-const isTemporary = (e: unknown) => e instanceof ApiError && [429, 500, 503, 504].includes(e.status);
+/**
+ * 1回の問い合わせを待つ時間。混み合っているとき、Geminiが返事をしないまま止まることがある
+ * 付箋の分析は1つずつ順番に処理するので、1つが止まると後ろの分析がすべて止まり、付箋が出なくなる
+ */
+const ANALYZE_TIMEOUT_MS = 25_000;
+const TRANSCRIBE_TIMEOUT_MS = 10 * 60_000; // 長い録音の書き起こしは時間がかかる
 
-/** Geminiを呼ぶ。一時的なエラーなら予備のモデル、最後にもう一度元のモデルで試す */
-async function generate(ai: GoogleGenAI, params: Omit<GenerateContentParameters, "model">) {
+/** 決めた時間のうちに返事が無かった */
+class GeminiTimeoutError extends Error {
+  constructor(model: string, ms: number) {
+    super(`${model} から ${ms / 1000} 秒たっても返事がありません`);
+  }
+}
+
+/** 一時的なエラーかどうか（待てば通る可能性がある） */
+const isTemporary = (e: unknown) =>
+  e instanceof GeminiTimeoutError || (e instanceof ApiError && [429, 500, 503, 504].includes(e.status));
+
+/** Geminiを呼ぶ。一時的なエラーや時間切れなら予備のモデル、最後にもう一度元のモデルで試す */
+async function generate(
+  ai: GoogleGenAI, params: Omit<GenerateContentParameters, "model">, timeoutMs = ANALYZE_TIMEOUT_MS,
+) {
   const attempts = [MODEL, FALLBACK_MODEL, MODEL];
   let lastError: unknown;
   for (const [i, model] of attempts.entries()) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       // 予備のモデルは考える量の設定に対応していないことがあるので外す
       const config = model === MODEL ? params.config : { ...params.config, thinkingConfig: undefined };
-      return await ai.models.generateContent({ ...params, config, model });
+      return await ai.models.generateContent({ ...params, config: { ...config, abortSignal: controller.signal }, model });
     } catch (e) {
-      lastError = e;
-      if (!isTemporary(e)) throw e;
-      console.warn(`[gemini] ${model} が一時的に使えません（${(e as ApiError).status}）。再試行します (${i + 1}/${attempts.length})`);
+      const error = controller.signal.aborted ? new GeminiTimeoutError(model, timeoutMs) : e;
+      lastError = error;
+      if (!isTemporary(error)) throw error;
+      const reason = error instanceof ApiError ? error.status : "時間切れ";
+      console.warn(`[gemini] ${model} が一時的に使えません（${reason}）。再試行します (${i + 1}/${attempts.length})`);
       if (i < attempts.length - 1) await new Promise((r) => setTimeout(r, 800 * (i + 1)));
+    } finally {
+      clearTimeout(timer);
     }
   }
   throw lastError;
@@ -55,6 +78,7 @@ async function generate(ai: GoogleGenAI, params: Omit<GenerateContentParameters,
 /** 画面に出すエラーの文言 */
 export function geminiErrorMessage(e: unknown, fallback: string) {
   if (e instanceof ApiError && e.status === 429) return "Geminiの利用回数の上限に達しました。少し待ってから試してください";
+  if (e instanceof GeminiTimeoutError) return "Geminiから返事がありません。少し待ってから試してください";
   if (isTemporary(e)) return "Geminiが混み合っています。少し待ってから試してください";
   if (e instanceof ApiError && (e.status === 400 || e.status === 403)) return "GeminiのAPIキーかモデル名が正しくないようです（.env.local を確認）";
   return fallback;
@@ -302,7 +326,7 @@ export async function transcribeWithGemini(ai: GoogleGenAI, file: File): Promise
         temperature: 0,
         thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL }, // 書き起こしに考える必要はない
       },
-    });
+    }, TRANSCRIBE_TIMEOUT_MS);
     const parsed = TranscribeResponse.parse(JSON.parse(response.text ?? "{}"));
     return { sentences: parsed.sentences.map((s) => s.trim()).filter(Boolean) };
   } finally {

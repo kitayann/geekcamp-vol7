@@ -39,8 +39,13 @@ export async function POST(request: Request) {
         : resolveReviewedLinks(input, mockReviewLinks(input));
       return Response.json(AnalyzeResponse.parse({ cards: [], links }), { headers });
     }
-    const result = ai ? await analyzeWithGemini(ai, input) : mockAnalyze(input);
-    return Response.json(AnalyzeResponse.parse(result), { headers });
+    const result = AnalyzeResponse.parse(ai ? await analyzeWithGemini(ai, input) : mockAnalyze(input));
+    // 「付箋が出ない」ときに、AIが0枚で返したのか、画面側で消えたのかを見分けるための記録
+    const sentenceCount = input.mode === "rebuild" ? input.lines.length : input.lines?.length ?? 1;
+    console.info(
+      `[analyze] ${input.mode ?? "chunk"}（${headers["x-analyzer"]}）: ${sentenceCount}文 → 付箋${result.cards.length}枚・矢印${result.links.length}本`,
+    );
+    return Response.json(result, { headers });
   } catch (e) {
     console.error("[analyze] Geminiの処理に失敗", e);
     return Response.json({ error: geminiErrorMessage(e, "AIの処理に失敗しました") }, { status: 502 });
