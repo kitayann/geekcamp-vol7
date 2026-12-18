@@ -10,6 +10,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
  *   → start() が返すトラックを、ブラウザの音声認識にそのまま渡す（Chromeの「既定のマイクをそのまま聞く」より拾える範囲が広い）
  * - level: 持ち上げたあとの音の大きさ（0〜1）。音量メーターに使う
  * - sensitivity（0〜1）を上げるほど、音を大きく持ち上げる（1倍〜16倍）
+ * - switchDevice() で、録音を止めずにマイクだけ差し替えられる（音声認識に渡したトラックはそのまま）
  */
 
 const WORKLET = `class PcmCapture extends AudioWorkletProcessor {
@@ -31,8 +32,20 @@ const VOICE_THRESHOLD = 0.01;
 /** 感度（0〜1）を、音を持ち上げる倍率（1〜16倍）に直す */
 const gainOf = (sensitivity: number) => Math.pow(16, sensitivity);
 
+/** マイクを開くときの設定 */
+const audioConstraints = (deviceId?: string): MediaTrackConstraints => ({
+  deviceId: deviceId ? { exact: deviceId } : undefined,
+  // エコー除去・ノイズ除去はオフにする。
+  // オンだと、パソコンのスピーカーから流れている音（講義動画など）を「エコー」として消してしまい、
+  // 人の耳には聞こえているのに文字起こしされない。
+  echoCancellation: false,
+  noiseSuppression: false,
+  autoGainControl: true,
+});
+
 type Capture = {
   stream?: MediaStream;
+  source?: MediaStreamAudioSourceNode; // マイクの入口（切り替えるときはここだけ差し替える）
   context?: AudioContext;
   output?: MediaStreamTrack;
   meter?: AudioWorkletNode;
@@ -90,17 +103,7 @@ export function useMicCapture({ sensitivity, deviceId }: Options) {
     captureRef.current = capture;
     setError(null);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          deviceId: deviceId ? { exact: deviceId } : undefined,
-          // エコー除去・ノイズ除去はオフにする。
-          // オンだと、パソコンのスピーカーから流れている音（講義動画など）を「エコー」として消してしまい、
-          // 人の耳には聞こえているのに文字起こしされない。
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: true,
-        },
-      });
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints(deviceId) });
       if (captureRef.current !== capture) {
         stream.getTracks().forEach((track) => track.stop());
         return null;
@@ -117,6 +120,7 @@ export function useMicCapture({ sensitivity, deviceId }: Options) {
       if (captureRef.current !== capture) return null;
 
       const source = ctx.createMediaStreamSource(stream);
+      capture.source = source;
       const gain = ctx.createGain();
       gain.gain.value = gainOf(opts.current.sensitivity);
       // 持ち上げすぎて音が割れないように、大きい音は抑える
@@ -165,7 +169,40 @@ export function useMicCapture({ sensitivity, deviceId }: Options) {
     }
   }, [deviceId, refreshDevices, stop]);
 
+  /**
+   * 録音中にマイクを替える。新しいマイクを開けてから入口だけ差し替えるので、音声認識は止まらない
+   * 失敗したときは前のマイクのまま続け、false を返す
+   */
+  const switchSeqRef = useRef(0);
+  const switchDevice = useCallback(async (nextDeviceId: string) => {
+    const capture = captureRef.current;
+    const gain = gainRef.current;
+    if (!capture?.context || !capture.source || !gain) return false;
+    const seq = ++switchSeqRef.current;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints(nextDeviceId) });
+      // 待っている間に録音が止まった・もっと新しい切り替えが始まったときは使わない
+      if (captureRef.current !== capture || seq !== switchSeqRef.current || !capture.context) {
+        stream.getTracks().forEach((track) => track.stop());
+        return false;
+      }
+      const source = capture.context.createMediaStreamSource(stream);
+      source.connect(gain);
+      capture.source?.disconnect();
+      capture.stream?.getTracks().forEach((track) => track.stop());
+      capture.stream = stream;
+      capture.source = source;
+      setError(null);
+      return true;
+    } catch {
+      if (captureRef.current === capture && seq === switchSeqRef.current) {
+        setError("マイクを切り替えられませんでした。前のマイクのまま録音を続けます");
+      }
+      return false;
+    }
+  }, []);
+
   useEffect(() => stop, [stop]);
 
-  return { active, level, speaking, threshold: VOICE_THRESHOLD, devices, error, start, stop };
+  return { active, level, speaking, threshold: VOICE_THRESHOLD, devices, error, start, stop, switchDevice };
 }
