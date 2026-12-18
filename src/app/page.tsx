@@ -1,11 +1,15 @@
 "use client";
 
 import Image from "next/image";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Board } from "@/components/board/Board";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Board, sectionIndexOf, sectionLabel, type BoardLayout, type BoardSection,
+} from "@/components/board/Board";
+import { BoardHistory } from "@/components/history/BoardHistory";
 import { useMicCapture } from "@/hooks/useMicCapture";
 import { useSpeech } from "@/hooks/useSpeech";
 import { analyzeChunk, groupSentences, splitAnalyzeLine, transcribeFile, withPeriod } from "@/lib/api";
+import { deleteBoard, listBoards, loadBoard, saveBoard, saveSummary, type BoardSummary } from "@/lib/boardStore";
 import {
   MAX_AUDIO_BYTES, MAX_CARD_TEXT_LENGTH, RELATION_COLORS, RELATION_LABELS, RelationType, type Card, type Link,
 } from "@/lib/schema";
@@ -30,6 +34,176 @@ type CardAction = { card: Card; kind: "edit" | "delete"; busy?: boolean; error?:
 /** 矢印の修正：既存の矢印を直すか、ドラッグでつないだ新しい矢印の種類を選ぶ */
 type LinkAction = { id: string } | { from: string; to: string };
 const REBUILD_INTERVAL_MS = 60_000;
+const SAVE_DELAY_MS = 400; // 変更がこれだけ落ち着いたらブラウザに保存する
+const LAST_BOARD_KEY = "nodify:last-board";
+
+/** ブラウザに保存するボード1枚分 */
+type SavedBoard = {
+  version: 1;
+  cards: BoardCard[];
+  links: Link[];
+  lines: TranscriptLine[];
+  manualCards: BoardCard[]; // 手を加えた付箋（再構築で作り直さない）
+  layout: BoardLayout;
+  sections?: BoardSection[]; // 「ここから新しく始める」の区切り（古い保存には無い）
+};
+
+function parseSaved(value: unknown): SavedBoard | undefined {
+  const data = value as Partial<SavedBoard> | undefined;
+  if (data?.version !== 1) return undefined;
+  if (![data.cards, data.links, data.lines, data.manualCards].every(Array.isArray) || !data.layout) return undefined;
+  return data as SavedBoard;
+}
+
+/** 一覧に出す名前：いちばん初めの付箋、なければ初めの文 */
+function autoTitle(data: SavedBoard) {
+  const text = data.cards[0]?.text ?? data.lines[0]?.text ?? "";
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  return oneLine ? oneLine.slice(0, 40) : "無題のボード";
+}
+
+/** 文の番号（「line-12」なら 12）。区切りは、この番号で前後を決める */
+const lineNumber = (id: string) => Number(id.slice("line-".length));
+
+/** 「line-12」のような連番のIDから、次に使う番号を出す */
+function nextSeq(ids: string[], prefix: string) {
+  return ids.reduce((next, id) => {
+    const n = id.startsWith(prefix) ? Number(id.slice(prefix.length)) : NaN;
+    return Number.isInteger(n) ? Math.max(next, n + 1) : next;
+  }, 0);
+}
+
+const newBoardId = () => `board-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+function rememberBoard(id: string | null) {
+  try {
+    if (id) localStorage.setItem(LAST_BOARD_KEY, id);
+    else localStorage.removeItem(LAST_BOARD_KEY);
+  } catch {
+    // 保存できなくても、次に開いたとき新しいボードになるだけ
+  }
+}
+
+/**
+ * 保存したボードの一覧（左）と、開いているボード（右）
+ * ボードを切り替えると Workspace を作り直すので、録音やAIの処理は切り替えのたびに初めからになる
+ */
+export default function Home() {
+  const [boards, setBoards] = useState<BoardSummary[] | null>(null);
+  const [current, setCurrent] = useState<{ id: string; saved?: SavedBoard } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const boardsRef = useRef<BoardSummary[]>([]);
+  const deletedRef = useRef(new Set<string>());
+
+  const updateBoards = useCallback((update: (list: BoardSummary[]) => BoardSummary[]) => {
+    boardsRef.current = update(boardsRef.current);
+    setBoards(boardsRef.current);
+  }, []);
+
+  // 前回開いていたボードを開く（なければ新しいボード）
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      let list: BoardSummary[] = [];
+      let opened: { id: string; saved?: SavedBoard } = { id: newBoardId() };
+      try {
+        list = await listBoards();
+        const last = localStorage.getItem(LAST_BOARD_KEY);
+        const saved = list.some(({ id }) => id === last) ? parseSaved(await loadBoard(last!)) : undefined;
+        if (saved) opened = { id: last!, saved };
+      } catch {
+        if (!cancelled) setStorageError("保存したボードを読み込めませんでした");
+      }
+      if (cancelled) return;
+      updateBoards(() => list);
+      setCurrent(opened);
+    })();
+    return () => { cancelled = true; };
+  }, [updateBoards]);
+
+  const save = useCallback((id: string, data: SavedBoard) => {
+    if (deletedRef.current.has(id)) return;
+    const existing = boardsRef.current.find((board) => board.id === id);
+    if (!existing && !data.lines.length && !data.cards.length) return; // 空のボードは一覧に増やさない
+    const now = Date.now();
+    const summary: BoardSummary = {
+      id,
+      title: existing?.titleEdited ? existing.title : autoTitle(data),
+      titleEdited: existing?.titleEdited ?? false,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    updateBoards((list) => [summary, ...list.filter((board) => board.id !== id)]);
+    rememberBoard(id);
+    saveBoard(summary, data).then(
+      () => setStorageError(null),
+      () => setStorageError("ボードを保存できませんでした（ブラウザの保存領域がいっぱいかもしれません）"),
+    );
+  }, [updateBoards]);
+
+  const openBoard = async (id: string) => {
+    if (busy || id === current?.id) return;
+    try {
+      const saved = parseSaved(await loadBoard(id));
+      if (!saved) throw new Error("broken");
+      setCurrent({ id, saved });
+      rememberBoard(id);
+    } catch {
+      setStorageError("ボードを開けませんでした");
+    }
+  };
+
+  const newBoard = () => {
+    if (busy) return;
+    setCurrent({ id: newBoardId() });
+    rememberBoard(null);
+  };
+
+  const renameBoard = (id: string, title: string) => {
+    const board = boardsRef.current.find((item) => item.id === id);
+    if (!board || board.title === title) return;
+    const next = { ...board, title, titleEdited: true };
+    updateBoards((list) => list.map((item) => item.id === id ? next : item));
+    saveSummary(next).catch(() => setStorageError("名前を保存できませんでした"));
+  };
+
+  const removeBoard = (id: string) => {
+    if (busy && id === current?.id) return;
+    deletedRef.current.add(id);
+    updateBoards((list) => list.filter((board) => board.id !== id));
+    deleteBoard(id).catch(() => setStorageError("ボードを削除できませんでした"));
+    if (id === current?.id) {
+      setCurrent({ id: newBoardId() });
+      rememberBoard(null);
+    }
+  };
+
+  if (!boards || !current) {
+    return <div className="flex h-screen items-center justify-center text-sm text-gray-500">読み込み中…</div>;
+  }
+  const currentId = current.id;
+  return (
+    <div className="flex h-screen">
+      <BoardHistory
+        boards={boards}
+        currentId={currentId}
+        busy={busy}
+        error={storageError}
+        onOpen={(id) => void openBoard(id)}
+        onNew={newBoard}
+        onRename={renameBoard}
+        onDelete={removeBoard}
+      />
+      <Workspace
+        key={currentId}
+        saved={current.saved}
+        onSave={(data) => save(currentId, data)}
+        onBusyChange={setBusy}
+      />
+    </div>
+  );
+}
 
 function associateCards(cards: Card[], lineIds: string[]): BoardCard[] {
   return cards.map((card) => {
@@ -45,15 +219,25 @@ function associateCards(cards: Card[], lineIds: string[]): BoardCard[] {
  *          → useSpeech（ブラウザの音声認識）が話の切れ目で区切る ─┐
  *   録音ファイル → /api/transcribe（Gemini）──────────────────┴→ /api/analyze（Geminiで文脈理解）→ Board
  */
-export default function Home() {
-  const [cards, setCards] = useState<Card[]>([]);
-  const [links, setLinks] = useState<Link[]>([]);
+function Workspace({ saved, onSave, onBusyChange }: {
+  saved?: SavedBoard;
+  /** 中身が変わったとき（少し待ってまとめて呼ぶ） */
+  onSave: (data: SavedBoard) => void;
+  /** 録音中・AIの処理中か（その間はほかのボードに切り替えない） */
+  onBusyChange: (busy: boolean) => void;
+}) {
+  const [initial] = useState(() => ({
+    cards: saved?.cards ?? [], links: saved?.links ?? [], lines: saved?.lines ?? [], sections: saved?.sections ?? [],
+  }));
+  const [cards, setCards] = useState<BoardCard[]>(initial.cards);
+  const [links, setLinks] = useState<Link[]>(initial.links);
   const [cardAction, setCardAction] = useState<CardAction | null>(null);
   const [linkAction, setLinkAction] = useState<LinkAction | null>(null);
   const [pending, setPending] = useState(0);
   const [apiError, setApiError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
-  const [lines, setLines] = useState<TranscriptLine[]>([]);
+  const [lines, setLines] = useState<TranscriptLine[]>(initial.lines);
+  const [sections, setSections] = useState<BoardSection[]>(initial.sections);
   const [fileStatus, setFileStatus] = useState<string | FileAnalysis | null>(null);
   const [fileBusy, setFileBusy] = useState(false);
   const [failedChunks, setFailedChunks] = useState<Record<string, FailedChunk>>({});
@@ -65,16 +249,59 @@ export default function Home() {
   const [micId, setMicId] = useState(""); // 空なら既定のマイク
   const [micStarting, setMicStarting] = useState(false);
   const micStartingRef = useRef(false);
-  const cardsRef = useRef<BoardCard[]>([]);
-  const linksRef = useRef<Link[]>([]);
-  const manualCardsRef = useRef(new Map<string, BoardCard>());
+  const cardsRef = useRef<BoardCard[]>(initial.cards);
+  const linksRef = useRef<Link[]>(initial.links);
+  const manualCardsRef = useRef(new Map<string, BoardCard>(saved?.manualCards.map((card) => [card.id, card])));
   const cardActionPending = useRef(false);
   const rebuiltLinesRef = useRef(new Set<string>());
   const queueRef = useRef<Promise<unknown>>(Promise.resolve());
-  const linesRef = useRef<TranscriptLine[]>([]);
-  const lineSeqRef = useRef(0);
-  const linkSeqRef = useRef(0);
+  const linesRef = useRef<TranscriptLine[]>(initial.lines);
+  const lineSeqRef = useRef(nextSeq(initial.lines.map(({ id }) => id), "line-"));
+  const linkSeqRef = useRef(nextSeq(initial.links.map(({ id }) => id), "link-manual-"));
   const analysisScopeRef = useRef<AbortController | null>(null);
+  const layoutRef = useRef<BoardLayout>(saved?.layout ?? { positions: {}, colors: {} });
+  const sectionsRef = useRef<BoardSection[]>(initial.sections);
+
+  /* ---------- ブラウザへの保存 ---------- */
+  const onSaveRef = useRef(onSave);
+  useEffect(() => { onSaveRef.current = onSave; }, [onSave]);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveNow = useCallback(() => {
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = null;
+    onSaveRef.current({
+      version: 1,
+      cards: cardsRef.current,
+      links: linksRef.current,
+      lines: linesRef.current,
+      manualCards: [...manualCardsRef.current.values()],
+      layout: layoutRef.current,
+      sections: sectionsRef.current,
+    });
+  }, []);
+  const scheduleSave = useCallback(() => {
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(saveNow, SAVE_DELAY_MS);
+  }, [saveNow]);
+  useEffect(() => {
+    const unchanged = cards === initial.cards && links === initial.links && lines === initial.lines
+      && sections === initial.sections;
+    if (unchanged) return; // 開いただけでは保存しない
+    scheduleSave();
+  }, [cards, links, lines, sections, initial, scheduleSave]);
+  // 待っている保存は、ページを閉じる・ほかのボードに切り替えるときにすぐ書く
+  useEffect(() => {
+    const flushPending = () => { if (saveTimerRef.current) saveNow(); };
+    window.addEventListener("pagehide", flushPending);
+    return () => {
+      window.removeEventListener("pagehide", flushPending);
+      flushPending();
+    };
+  }, [saveNow]);
+  const changeLayout = useCallback((layout: BoardLayout) => {
+    layoutRef.current = layout;
+    scheduleSave();
+  }, [scheduleSave]);
 
   const updateCards = useCallback((next: BoardCard[]) => {
     cardsRef.current = next.sort((a, b) => a.order - b.order);
@@ -220,6 +447,16 @@ export default function Home() {
     });
   }, [updateCards, updateLinks]);
 
+  /** 区切りをまたいで付箋が混ざらないよう、区切りごとに分けて作り直す */
+  const rebuildBySection = useCallback((lineIds: string[]) => {
+    const parts = new Map<number, string[]>();
+    for (const id of lineIds) {
+      const index = sectionIndexOf(sectionsRef.current, lineNumber(id));
+      parts.set(index, [...(parts.get(index) ?? []), id]);
+    }
+    for (const part of parts.values()) rebuild(part);
+  }, [rebuild]);
+
   const openCardAction = useCallback((id: string, kind: CardAction["kind"]) => {
     const card = cardsRef.current.find((item) => item.id === id);
     if (card) setCardAction({ card, kind });
@@ -322,7 +559,7 @@ export default function Home() {
     onFinish: () => {
       const session = sessionRef.current;
       sessionRef.current = null;
-      if (session) rebuild(session.lineIds);
+      if (session) rebuildBySection(session.lineIds);
     },
   });
   const { flush } = speech;
@@ -332,6 +569,8 @@ export default function Home() {
   const { stop: stopMic } = mic;
 
   const recording = speech.listening;
+  const busy = recording || micStarting || fileBusy || pending > 0;
+  useEffect(() => onBusyChange(busy), [busy, onBusyChange]);
   const startRecording = async () => {
     if (micStartingRef.current || recording) return;
     micStartingRef.current = true;
@@ -361,11 +600,41 @@ export default function Home() {
       const session = sessionRef.current;
       if (!session) return;
       flush();
-      rebuild(session.lineIds.slice(session.windowStart));
+      rebuildBySection(session.lineIds.slice(session.windowStart));
       session.windowStart = session.lineIds.length;
     }, REBUILD_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [recording, flush, rebuild]);
+  }, [recording, flush, rebuildBySection]);
+
+  /* ---------- 「ここから新しく始める」の区切り ---------- */
+  const updateSections = useCallback((next: BoardSection[]) => {
+    sectionsRef.current = next;
+    setSections(next);
+  }, []);
+  const lastLine = lines.at(-1);
+  // 前の区切りから1文も無いうちは、もう一度区切れない
+  const canStartSection = !!lastLine && lineNumber(lastLine.id) >= (sections.at(-1)?.start ?? 0);
+  const startSection = () => {
+    if (!canStartSection) return;
+    if (recording) {
+      // ここまでに話した分を先にAIへ送り、前の区切りの付箋として作り終える
+      flush();
+      const session = sessionRef.current;
+      if (session) {
+        rebuildBySection(session.lineIds.slice(session.windowStart));
+        session.windowStart = session.lineIds.length;
+      }
+    }
+    const now = Date.now();
+    updateSections([...sectionsRef.current, { id: `section-${now.toString(36)}`, start: lineSeqRef.current, createdAt: now }]);
+  };
+  const removeSection = useCallback((id: string) => {
+    updateSections(sectionsRef.current.filter((section) => section.id !== id));
+  }, [updateSections]);
+  const cardSections = useMemo(() => new Map(cards.map((card) => {
+    const number = Number.isFinite(card.order) ? card.order : lineNumber(card.lineIds[0] ?? "");
+    return [card.id, Number.isFinite(number) ? sectionIndexOf(sections, number) : sections.length];
+  })), [cards, sections]);
 
   /** 録音ファイルを文字起こしして、数文ずつAIに送る */
   const handleFile = useCallback(
@@ -405,6 +674,9 @@ export default function Home() {
   );
 
   const interim = speech.interim;
+  // 付箋を作っている途中か：文字起こしが始まった（話している途中の文が出た）ところから、
+  // 文がAIに送られて付箋になるまで（付箋の編集・削除の処理は除く）
+  const generating = (recording && (interim !== "" || speech.queued > 0)) || pending - (cardAction?.busy ? 1 : 0) > 0;
   const error = speech.error ?? mic.error ?? apiError;
   const failedFileChunks = typeof fileStatus === "object" && fileStatus
     ? fileStatus.failedIds.filter((id) => failedChunks[id]).length
@@ -416,7 +688,7 @@ export default function Home() {
       : `「${fileStatus.name}」の分析が終わりました（${fileStatus.sentenceCount}文）`;
 
   return (
-    <main className="flex h-screen flex-col">
+    <main className="flex h-full min-w-0 flex-1 flex-col">
       <header className="flex flex-wrap items-center gap-3 border-b border-gray-200 px-4 py-3 dark:border-gray-700">
         <div className="flex basis-full flex-wrap items-center gap-x-3 gap-y-1">
           <h1 className="relative h-[42px] w-[116px] shrink-0 overflow-hidden rounded">
@@ -473,6 +745,15 @@ export default function Home() {
             }}
           />
         </label>
+        <button
+          type="button"
+          onClick={startSection}
+          disabled={!canStartSection}
+          title="同じボードのまま、ここから先を新しい話題として分けます"
+          className="rounded border border-gray-300 px-3 py-2 text-sm disabled:opacity-50 dark:border-gray-600"
+        >
+          ⤵ ここから新しく始める
+        </button>
         {recording && (
           <MicMeter
             level={mic.level}
@@ -538,6 +819,12 @@ export default function Home() {
             onSelectLink={(id) => setLinkAction({ id })}
             onConnectCards={connectCards}
             onMoveCard={(id) => markManual([id])}
+            initialLayout={saved?.layout}
+            onLayoutChange={changeLayout}
+            sections={sections}
+            cardSections={cardSections}
+            onRemoveSection={removeSection}
+            generating={generating}
           />
         </section>
 
@@ -580,10 +867,21 @@ export default function Home() {
 
           {tab === "transcript" ? (
             <ol className="flex-1 overflow-auto border-t border-gray-200 px-4 py-2 text-sm dark:border-gray-700">
-              {lines.map((line) => {
+              {lines.map((line, i) => {
                 const failed = failedChunks[line.id];
+                const section = sectionIndexOf(sections, lineNumber(line.id));
+                const startsSection = section > 0
+                  && (i === 0 || sectionIndexOf(sections, lineNumber(lines[i - 1].id)) !== section);
                 return (
-                  <li key={line.id} className="py-1">
+                  <Fragment key={line.id}>
+                  {startsSection && (
+                    <li aria-label="区切り" className="my-2 flex items-center gap-2 text-xs font-bold text-gray-500">
+                      <span className="h-px flex-1 bg-gray-300 dark:bg-gray-600" />
+                      {sectionLabel(sections[section - 1], section - 1)}
+                      <span className="h-px flex-1 bg-gray-300 dark:bg-gray-600" />
+                    </li>
+                  )}
+                  <li className="py-1">
                     {line.from !== "mic" && (
                       <span className="mr-1 text-xs text-gray-400">{line.from === "file" ? "[録音]" : "[入力]"}</span>
                     )}
@@ -618,8 +916,17 @@ export default function Home() {
                       </button>
                     )}
                   </li>
+                  </Fragment>
                 );
               })}
+              {sections.length > 0 && !(lastLine && lineNumber(lastLine.id) >= sections.at(-1)!.start) && (
+                // 区切ったばかりで、まだ1文も無いとき
+                <li aria-label="区切り" className="my-2 flex items-center gap-2 text-xs font-bold text-gray-500">
+                  <span className="h-px flex-1 bg-gray-300 dark:bg-gray-600" />
+                  {sectionLabel(sections.at(-1)!, sections.length - 1)}
+                  <span className="h-px flex-1 bg-gray-300 dark:bg-gray-600" />
+                </li>
+              )}
               {interim && <li className="py-1 text-gray-400">{interim}</li>}
             </ol>
           ) : (

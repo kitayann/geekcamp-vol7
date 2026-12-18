@@ -35,6 +35,8 @@ const CURL = 16;
 const COLUMN_GAP = 58;
 const ROW_GAP = 50; // テープが上に少しはみ出すぶん、少し広め
 const BOARD_MARGIN = 24;
+const DIVIDER_HEIGHT = 28;
+const DIVIDER_INSET = 12; // 区切り線は付箋の列より少しだけ左右にはみ出させる
 const cardHeight = (text: string) => Math.max(CARD_WIDTH, NOTE_PADDING * 2 + 6 + text.split("\n").reduce(
   (height, line) => height + Math.max(1, Math.ceil(line.length / NOTE_CHARS_PER_LINE)) * NOTE_LINE, 0,
 ));
@@ -50,6 +52,13 @@ type CardNode = Node<{
   onManageCard: ManageCard;
   onColor: SetCardColor;
 }, "card">;
+type DividerNode = Node<{
+  label: string;
+  width: number;
+  onRemove: () => void;
+}, "divider">;
+type GhostNode = Node<Record<string, never>, "ghost">;
+type BoardNode = CardNode | DividerNode | GhostNode;
 type RelationEdge = Edge<{
   route: "horizontal" | "vertical" | "diagonal" | "free";
   bend?: { startY: number; endY: number; gutter?: number };
@@ -175,41 +184,92 @@ function packRows(rows: Card[][], links: Link[], columns: number) {
 /** 手で動かした付箋の位置（付箋ID → 位置）。動かした付箋につながる矢印は、位置関係から向きを決めて引く */
 type ManualPositions = Record<string, XYPosition>;
 
+/** ボードに保存する見た目（手で動かした位置と、付箋ごとに選んだ色） */
+export type BoardLayout = { positions: ManualPositions; colors: Record<string, NoteColor> };
+
+/**
+ * 「ここから新しく始める」の区切り。start 番目の文（line-◯◯ の番号）から先が、この区切りに入る
+ * 区切りが無い最初の部分は 0 番目、sections[i] から先は i+1 番目として数える
+ */
+export type BoardSection = { id: string; start: number; createdAt: number };
+
+const sectionTime = new Intl.DateTimeFormat("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+/** 区切りの見出し（index は sections の中の位置） */
+export function sectionLabel(section: BoardSection, index: number) {
+  return `話題 ${index + 2} ・ ${sectionTime.format(section.createdAt)}`;
+}
+/** 何番目の文が、どの区切りに入るか（0 = 区切りより前） */
+export function sectionIndexOf(sections: BoardSection[], lineNumber: number) {
+  return sections.filter(({ start }) => start <= lineNumber).length;
+}
+
+type Sections = { list: BoardSection[]; ofCard: Map<string, number>; onRemove: (id: string) => void };
+
 type NoteLook = { colors: Record<string, NoteColor>; fallback: NoteColor; onColor: SetCardColor };
 
 function buildGraph(
   cards: Card[], links: Link[], columns: number, onManageCard: ManageCard, manual: ManualPositions, look: NoteLook,
+  sections: Sections, generating: boolean,
 ) {
   const cardIds = new Set(cards.map(({ id }) => id));
   const validLinks = links.filter(({ from, to }) => from !== to && cardIds.has(from) && cardIds.has(to));
-  const rows = packRows(layout(cards, validLinks, columns), validLinks, columns);
+  // 区切りごとに並べて、上から順に積む（区切りをまたぐ矢印は、並べ方には使わず線だけ引く）
+  const bands = Array.from({ length: sections.list.length + 1 }, (_, index) => {
+    const inBand = cards.filter(({ id }) => (sections.ofCard.get(id) ?? 0) === index);
+    const ids = new Set(inBand.map(({ id }) => id));
+    const inner = validLinks.filter(({ from, to }) => ids.has(from) && ids.has(to));
+    return inBand.length ? packRows(layout(inBand, inner, columns), inner, columns) : [];
+  });
   const positions = new Map<string, { row: number; column: number }>();
   const nodes = new Map<string, CardNode>();
+  const dividers: DividerNode[] = [];
   const rowBounds: { top: number; bottom: number }[] = [];
+  const dividerWidth = Math.max(280, columns * (CARD_WIDTH + COLUMN_GAP) - COLUMN_GAP + DIVIDER_INSET * 2);
   let y = 0;
-  rows.forEach((row, index) => {
-    let height = 0;
-    row.forEach((card, column) => {
-      positions.set(card.id, { row: index, column });
-      nodes.set(card.id, {
-        id: card.id,
-        type: "card",
-        className: "[&:has([data-card-actions-open])]:z-10!",
-        position: manual[card.id] ?? { x: column * (CARD_WIDTH + COLUMN_GAP), y },
-        data: {
-          text: card.text,
-          source: card.source,
-          ports: [],
-          color: look.colors[card.id] ?? look.fallback,
-          onManageCard,
-          onColor: look.onColor,
-        },
+  let index = 0;
+  bands.forEach((rows, band) => {
+    const section = sections.list[band - 1];
+    if (section) {
+      const top = index ? y - ROW_GAP / 2 + 4 : y; // 前の付箋との間に置く
+      dividers.push({
+        id: `divider-${section.id}`,
+        type: "divider",
+        position: { x: -DIVIDER_INSET, y: top },
+        draggable: false,
+        selectable: false,
+        data: { label: sectionLabel(section, band - 1), width: dividerWidth, onRemove: () => sections.onRemove(section.id) },
       });
-      height = Math.max(height, cardHeight(card.text));
+      y = top + DIVIDER_HEIGHT + ROW_GAP / 2 + 8;
+    }
+    rows.forEach((row) => {
+      let height = 0;
+      row.forEach((card, column) => {
+        positions.set(card.id, { row: index, column });
+        nodes.set(card.id, {
+          id: card.id,
+          type: "card",
+          className: "[&:has([data-card-actions-open])]:z-10!",
+          position: manual[card.id] ?? { x: column * (CARD_WIDTH + COLUMN_GAP), y },
+          data: {
+            text: card.text,
+            source: card.source,
+            ports: [],
+            color: look.colors[card.id] ?? look.fallback,
+            onManageCard,
+            onColor: look.onColor,
+          },
+        });
+        height = Math.max(height, cardHeight(card.text));
+      });
+      rowBounds.push({ top: y, bottom: y + height });
+      y += height + ROW_GAP;
+      index++;
     });
-    rowBounds.push({ top: y, bottom: y + height });
-    y += height + ROW_GAP;
   });
+  // 作成中は、次の付箋が出るあたり（いちばん下）に仮の付箋を置く
+  const ghost: GhostNode[] = generating
+    ? [{ id: "generating", type: "ghost", position: { x: 0, y }, draggable: false, selectable: false, data: {} }]
+    : [];
 
   const lanes: { start: number; end: number }[][] = [];
   const exampleCounts = new Map<string, number>();
@@ -319,7 +379,7 @@ function buildGraph(
     }
   }
 
-  return { nodes: [...nodes.values()], edges };
+  return { nodes: [...dividers, ...nodes.values(), ...ghost] as BoardNode[], edges };
 }
 
 /** 折れ線の角を丸めたパスにする（角の大きさは前後の線の長さに合わせて小さくする） */
@@ -567,13 +627,50 @@ function ColorSwatches({ value, onChange }: { value: NoteColor; onChange: (color
   );
 }
 
+/** 「ここから新しく始める」の区切り線 */
+function DividerNodeView({ data }: NodeProps<DividerNode>) {
+  return (
+    <div data-image-divider data-label={data.label}
+      // 動かせない要素は React Flow が操作を受け付けなくするので、×ボタンのために受け付けるよう戻す
+      className="group/divider pointer-events-auto flex items-center gap-2 font-sans" style={{ width: data.width, height: DIVIDER_HEIGHT }}>
+      <span className="shrink-0 rounded-full bg-white px-3 py-1 text-xs font-bold text-gray-700 shadow-sm ring-1 ring-black/10 dark:bg-gray-800 dark:text-gray-100 dark:ring-white/15">
+        {data.label}
+      </span>
+      <span aria-hidden className="h-0 flex-1 border-t-2 border-dashed border-gray-400/70" />
+      <button type="button" onClick={data.onRemove}
+        title="この区切りを消す（前の話題とつなげる）" aria-label={`「${data.label}」の区切りを消す`}
+        className="nodrag nopan flex size-6 shrink-0 items-center justify-center rounded-full bg-white/80 text-sm text-gray-600 opacity-50 ring-1 ring-black/10 transition-opacity dark:bg-gray-800/80 dark:text-gray-300
+          group-hover/divider:opacity-100 hover:bg-white hover:text-gray-800 focus-visible:opacity-100 dark:hover:bg-gray-800 dark:hover:text-gray-100">
+        <span aria-hidden>×</span>
+      </button>
+    </div>
+  );
+}
+
+/** 「付箋を作成中…」の仮の付箋（点線の枠で、本物の付箋ではないと分かるようにする） */
+function GhostNodeView() {
+  return (
+    <div role="status" aria-label="付箋を作成中"
+      className="flex animate-pulse flex-col items-center justify-center gap-2 rounded-[3px] border-2 border-dashed border-amber-400/80 bg-amber-100/40 font-card text-xs font-medium text-amber-900 dark:bg-amber-200/10 dark:text-amber-200"
+      style={{ width: CARD_WIDTH, height: CARD_WIDTH }}>
+      <span aria-hidden className="flex gap-1">
+        {[0, 150, 300].map((delay) => (
+          <span key={delay} className="size-1.5 animate-bounce rounded-full bg-current" style={{ animationDelay: `${delay}ms` }} />
+        ))}
+      </span>
+      付箋を作成中…
+    </div>
+  );
+}
+
 const CONNECT_SOURCE = "connect-source";
 const CONNECT_TARGET = "connect-target";
-const nodeTypes = { card: CardNodeView };
+const nodeTypes = { card: CardNodeView, divider: DividerNodeView, ghost: GhostNodeView };
 const edgeTypes = { relation: RelationEdgeView };
 
 export function Board({
-  cards, links, onManageCard, onSelectLink, onConnectCards, onMoveCard,
+  cards, links, onManageCard, onSelectLink, onConnectCards, onMoveCard, initialLayout, onLayoutChange,
+  sections = [], cardSections, onRemoveSection, generating = false,
 }: {
   cards: Card[];
   links: Link[];
@@ -584,11 +681,29 @@ export function Board({
   onConnectCards: (from: string, to: string) => void;
   /** 付箋を手で動かし終えたとき */
   onMoveCard: (id: string) => void;
+  /** 保存してあった見た目（開いたときだけ使う） */
+  initialLayout?: BoardLayout;
+  /** 位置や色が変わったとき（保存用） */
+  onLayoutChange?: (layout: BoardLayout) => void;
+  /** 「ここから新しく始める」の区切り */
+  sections?: BoardSection[];
+  /** 付箋ID → 何番目の区切りに入るか（0 = 区切りより前） */
+  cardSections?: Map<string, number>;
+  onRemoveSection?: (id: string) => void;
+  /** 付箋を作っている途中か（聞き取った文を送る前・AIの処理中） */
+  generating?: boolean;
 }) {
   const boardRef = useRef<HTMLDivElement>(null);
-  const [manual, setManual] = useState<ManualPositions>({});
+  const [initial] = useState<BoardLayout>(() => initialLayout ?? { positions: {}, colors: {} });
+  const [manual, setManual] = useState<ManualPositions>(initial.positions);
   const [defaultColor, setDefaultColor] = useDefaultNoteColor();
-  const [cardColors, setCardColors] = useState<Record<string, NoteColor>>({});
+  const [cardColors, setCardColors] = useState<Record<string, NoteColor>>(initial.colors);
+  const onLayoutChangeRef = useRef(onLayoutChange);
+  useEffect(() => { onLayoutChangeRef.current = onLayoutChange; }, [onLayoutChange]);
+  useEffect(() => {
+    if (manual === initial.positions && cardColors === initial.colors) return; // 開いただけでは保存しない
+    onLayoutChangeRef.current?.({ positions: manual, colors: cardColors });
+  }, [manual, cardColors, initial]);
   const setCardColor = useCallback<SetCardColor>((id, color) => {
     setCardColors((previous) => ({ ...previous, [id]: color }));
   }, []);
@@ -608,12 +723,14 @@ export function Board({
   const { nodes, edges } = useMemo(
     () => buildGraph(cards, links, columns, onManageCard, manual, {
       colors: cardColors, fallback: defaultColor, onColor: setCardColor,
-    }),
-    [cards, links, columns, onManageCard, manual, cardColors, defaultColor, setCardColor],
+    }, {
+      list: sections, ofCard: cardSections ?? new Map(), onRemove: (id) => onRemoveSection?.(id),
+    }, generating),
+    [cards, links, columns, onManageCard, manual, cardColors, defaultColor, setCardColor, sections, cardSections, onRemoveSection, generating],
   );
   const movedCount = cards.filter(({ id }) => manual[id]).length;
 
-  const onNodesChange: OnNodesChange<CardNode> = (changes) => {
+  const onNodesChange: OnNodesChange<BoardNode> = (changes) => {
     const moves = changes.getByType("position").filter((change) => change.position);
     if (!moves.length) return;
     setManual((previous) => {
@@ -681,6 +798,15 @@ export function Board({
             {imageStatus}
           </p>
         </Panel>
+        {/* ボードをどこまでスクロールしていても見えるように、下にも出す */}
+        {generating && (
+          <Panel position="bottom-center">
+            <span className="flex items-center gap-1.5 rounded-full bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900 shadow-sm ring-1 ring-amber-300">
+              <span aria-hidden className="size-2 animate-ping rounded-full bg-amber-500" />
+              付箋を作成中…
+            </span>
+          </Panel>
+        )}
       </ReactFlow>
     </div>
   );
