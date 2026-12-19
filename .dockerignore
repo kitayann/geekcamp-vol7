@@ -1,0 +1,12 @@
+# イメージに入れないもの（.env* にはAPIキーが入っているので絶対に入れない）
+.env*
+!.env.example
+.git
+.next
+node_modules
+.claude
+*.tsbuildinfo
+npm-debug.log*
+.DS_Store
+Dockerfile
+.dockerignore

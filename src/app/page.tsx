@@ -11,7 +11,7 @@ import { useSpeech } from "@/hooks/useSpeech";
 import { analyzeChunk, groupSentences, splitAnalyzeLine, transcribeFile, withPeriod } from "@/lib/api";
 import { deleteBoard, listBoards, loadBoard, saveBoard, saveSummary, type BoardSummary } from "@/lib/boardStore";
 import {
-  MAX_AUDIO_BYTES, MAX_CARD_TEXT_LENGTH, RELATION_COLORS, RELATION_LABELS, RelationType, type Card, type Link,
+  MAX_AUDIO_BYTES, MAX_AUDIO_MB, MAX_CARD_TEXT_LENGTH, RELATION_COLORS, RELATION_LABELS, RelationType, type Card, type Link,
 } from "@/lib/schema";
 
 type TranscriptLine = {
@@ -821,7 +821,7 @@ function Workspace({ saved, onSave, onBusyChange, flushSaveRef }: {
   const handleFile = useCallback(
     async (file: File) => {
       if (file.size > MAX_AUDIO_BYTES) {
-        setApiError("ファイルが大きすぎます（100MBまで）");
+        setApiError(`ファイルが大きすぎます（${MAX_AUDIO_MB}MBまで）`);
         return;
       }
       setApiError(null);

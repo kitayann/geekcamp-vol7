@@ -1,4 +1,4 @@
-import { MAX_AUDIO_BYTES, TranscribeResponse } from "@/lib/schema";
+import { MAX_AUDIO_BYTES, MAX_AUDIO_MB, TranscribeResponse } from "@/lib/schema";
 import { geminiErrorMessage, getGemini, transcribeWithGemini } from "@/lib/gemini";
 
 export const maxDuration = 300;
@@ -28,7 +28,7 @@ export async function POST(request: Request) {
     return Response.json({ error: "音声ファイルを選んでください" }, { status: 400 });
   }
   if (file.size > MAX_AUDIO_BYTES) {
-    return Response.json({ error: "ファイルが大きすぎます（100MBまで）" }, { status: 413 });
+    return Response.json({ error: `ファイルが大きすぎます（${MAX_AUDIO_MB}MBまで）` }, { status: 413 });
   }
   if (file.type && !file.type.startsWith("audio/") && !file.type.startsWith("video/")) {
     return Response.json({ error: "音声または動画のファイルを選んでください" }, { status: 415 });

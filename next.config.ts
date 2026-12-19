@@ -1,7 +1,8 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
+  // Cloud Run 用：動かすのに必要なファイルだけを .next/standalone にまとめる（Dockerfile で使う）
+  output: "standalone",
   cacheComponents: true,
   partialPrefetching: true,
   turbopack: {

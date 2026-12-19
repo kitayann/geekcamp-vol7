@@ -16,7 +16,7 @@ npm run dev
 **Chrome** で http://localhost:3000 を開き、「● 録音開始」を押してマイクを許可します。
 声を拾いにくいときは、使うマイクを選び直すか、録音中に出る「感度」を上げます（音を最大16倍まで持ち上げてから音声認識に渡します）。
 マイクを使わずに試すときは、右下の「マイクなしでテスト入力」に文を入れて「送る」を押します。
-録音済みの音声は「録音ファイルを読み込む」で選びます（mp3・wav・m4a など、100MBまで。Geminiのキーが必要）。
+録音済みの音声は「録音ファイルを読み込む」で選びます（mp3・wav・m4a など、30MBまで。Geminiのキーが必要）。
 
 ## Gemini のAPIキー（各自で作る）
 
@@ -44,6 +44,44 @@ APIキーは**メンバー間で共有しません**。使う人がそれぞれ�
 - モデルを変えるときは `GEMINI_MODEL` も書く（省略時は速さ優先の `gemini-3.5-flash-lite`。混み合っているときは `gemini-3.8-flash` に自動で切り替え）
 
 **キーが無くても開発できます。** キーが無いと、付箋と矢印はダミーの判定（つなぎ言葉で判断）で動きます。マイクの文字起こし、付箋ボード、画面まわりの作業はキー無しで進められます。キーが必要なのは、Geminiによる本物の分析・聞き間違いの補正と、録音ファイルの文字起こしだけです。
+
+## Cloud Run へのデプロイ
+
+`Dockerfile` と `next.config.ts` の `output: "standalone"` で、Google Cloud Run に置けます。
+手元に Docker が無くても、`gcloud` がソースを Cloud Build に送ってイメージを作ります。
+
+1. 使うサービスを有効にする（プロジェクトごとに1回）
+
+   ```bash
+   gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com
+   ```
+
+2. GeminiのAPIキーを Secret Manager に入れる（1回）。実行したらキーを貼り付けて Enter、最後に Ctrl+D
+
+   ```bash
+   gcloud secrets create gemini-api-key --data-file=-
+   ```
+
+3. Cloud Run がそのシークレットを読めるようにする（1回）。`PROJECT_NUMBER` は `gcloud projects describe $(gcloud config get project) --format='value(projectNumber)'` で調べる
+
+   ```bash
+   gcloud secrets add-iam-policy-binding gemini-api-key --member="serviceAccount:PROJECT_NUMBER-compute@developer.gserviceaccount.com" --role="roles/secretmanager.secretAccessor"
+   ```
+
+4. デプロイする（コードを変えたら、これだけ実行し直せばよい）
+
+   ```bash
+   gcloud run deploy kikinagara --source . --region asia-northeast1 --allow-unauthenticated --memory 1Gi --timeout 1800 --max-instances 3 --set-secrets GEMINI_API_KEY=gemini-api-key:latest
+   ```
+
+   最後に表示される `Service URL` を開く。マイクはHTTPSでないと使えないが、Cloud Run のURLはHTTPSなのでそのまま使える。
+
+注意すること：
+
+- `--allow-unauthenticated` で**URLを知っていれば誰でも使える**。使うたびにデプロイした人のGeminiのキーが消費されるので、URLを広く公開しない。`--max-instances` で同時に動く台数を抑えている
+- `--timeout 1800`（30分）は、長い録音の文字起こしが混み合って再試行しても途中で切れないようにするため
+- Cloud Run は1リクエスト32MiBまでなので、録音ファイルは30MBまで（`MAX_AUDIO_MB`）にしてある
+- 使っていないときは0台になるので、最初のアクセスだけ起動に数秒かかる
 
 ## 処理の流れ
 

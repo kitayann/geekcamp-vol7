@@ -106,5 +106,9 @@ export const TranscribeResponse = z.object({
 });
 export type TranscribeResponse = z.infer<typeof TranscribeResponse>;
 
-/** 文字起こしできるファイルの上限（Geminiのファイル上限に合わせる） */
-export const MAX_AUDIO_BYTES = 100 * 1024 * 1024;
+/**
+ * 文字起こしできるファイルの上限（MB）
+ * Cloud Run は1リクエスト32MiBまでなので、フォームの付加分も含めて収まるように少し下げてある
+ */
+export const MAX_AUDIO_MB = 30;
+export const MAX_AUDIO_BYTES = MAX_AUDIO_MB * 1024 * 1024;
