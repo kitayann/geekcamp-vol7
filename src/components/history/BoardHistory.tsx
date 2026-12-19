@@ -80,8 +80,11 @@ export function BoardHistory({
           className="rounded p-2 text-gray-600 hover:bg-gray-200 dark:text-gray-300 dark:hover:bg-gray-800">
           <PanelIcon />
         </button>
-        <button type="button" onClick={onNew} disabled={busy || isEmptyCurrent} title="新しいボード" aria-label="新しいボード"
-          className="rounded p-2 text-gray-600 hover:bg-gray-200 disabled:opacity-40 dark:text-gray-300 dark:hover:bg-gray-800">
+        <button type="button" onClick={onNew} disabled={busy && !isEmptyCurrent} title="新しいボード" aria-label="新しいボード"
+          aria-current={isEmptyCurrent ? "page" : undefined}
+          className={`rounded p-2 disabled:opacity-40 ${isEmptyCurrent
+            ? "bg-gray-200 text-gray-900 dark:bg-gray-700 dark:text-gray-50"
+            : "text-gray-600 hover:bg-gray-200 dark:text-gray-300 dark:hover:bg-gray-800"}`}>
           <PlusIcon />
         </button>
       </nav>
@@ -98,9 +101,13 @@ export function BoardHistory({
         </button>
       </div>
       <div className="px-2">
-        <button type="button" onClick={onNew} disabled={busy || isEmptyCurrent}
+        {/* 新しいボード（まだ一覧に無いボード）を開いているときは、ほかのボードと同じように灰色にして「いまここ」と分かるようにする */}
+        <button type="button" onClick={onNew} disabled={busy && !isEmptyCurrent}
+          aria-current={isEmptyCurrent ? "page" : undefined}
           title={isEmptyCurrent ? "いま開いているボードが新しいボードです" : undefined}
-          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 font-medium text-gray-800 hover:bg-gray-200 disabled:opacity-50 disabled:hover:bg-transparent dark:text-gray-100 dark:hover:bg-gray-800">
+          className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 font-medium disabled:opacity-50 disabled:hover:bg-transparent ${isEmptyCurrent
+            ? "bg-gray-200 text-gray-900 dark:bg-gray-700 dark:text-gray-50"
+            : "text-gray-800 hover:bg-gray-200 dark:text-gray-100 dark:hover:bg-gray-800"}`}>
           <PlusIcon />
           新しいボード
         </button>

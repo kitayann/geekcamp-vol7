@@ -1,7 +1,7 @@
 "use client";
 
 import Image from "next/image";
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import {
   Board, sectionIndexOf, sectionLabel, type BoardLayout, type BoardSection,
 } from "@/components/board/Board";
@@ -29,6 +29,7 @@ type FailedChunk = {
   retrying?: boolean;
 };
 
+type FailedRebuild = { lineIds: string[]; message: string };
 type FileAnalysis = { name: string; sentenceCount: number; failedIds: string[] };
 type BoardCard = Card & { lineIds: string[]; order: number };
 type CardAction = { card: Card; kind: "edit" | "delete"; error?: string };
@@ -51,6 +52,9 @@ type SavedBoard = {
   manualLinkPairs?: string[]; // 手で直した矢印の2枚の組（AIに上書きさせない。古い保存には無い）
   layout: BoardLayout;
   sections?: BoardSection[]; // 「ここから新しく始める」の区切り（古い保存には無い）
+  /** AIの分析に失敗した区間と、再構築の失敗（開き直しても再分析できるように。古い保存には無い） */
+  failedChunks?: Record<string, FailedChunk>;
+  failedRebuild?: FailedRebuild | null;
 };
 
 function parseSaved(value: unknown): SavedBoard | undefined {
@@ -100,6 +104,17 @@ export default function Home() {
   const [storageError, setStorageError] = useState<string | null>(null);
   const boardsRef = useRef<BoardSummary[]>([]);
   const deletedRef = useRef(new Set<string>());
+  const currentIdRef = useRef<string | null>(null); // いま開いているボード（保存の待ち時間中に切り替わっても正しく判定する）
+  const loadSeqRef = useRef(0); // ボードの読み込みの番号（最後に選んだボードの結果だけ使う）
+  const flushSaveRef = useRef<() => void>(() => {}); // 開いているボードの、待っている保存をすぐ書く
+
+  /** ボードを切り替える。前のボードの待っている保存は、切り替える前に書く */
+  const show = useCallback((next: { id: string; saved?: SavedBoard }) => {
+    flushSaveRef.current();
+    currentIdRef.current = next.id;
+    setCurrent(next);
+    rememberBoard(next.saved ? next.id : null);
+  }, []);
 
   const updateBoards = useCallback((update: (list: BoardSummary[]) => BoardSummary[]) => {
     boardsRef.current = update(boardsRef.current);
@@ -122,6 +137,7 @@ export default function Home() {
       }
       if (cancelled) return;
       updateBoards(() => list);
+      currentIdRef.current = opened.id;
       setCurrent(opened);
     })();
     return () => { cancelled = true; };
@@ -140,7 +156,8 @@ export default function Home() {
       updatedAt: now,
     };
     updateBoards((list) => [summary, ...list.filter((board) => board.id !== id)]);
-    rememberBoard(id);
+    // 切り替えたあとに前のボードの保存が走っても、「最後に開いたボード」は今のボードのままにする
+    if (id === currentIdRef.current) rememberBoard(id);
     saveBoard(summary, data).then(
       () => setStorageError(null),
       () => setStorageError("ボードを保存できませんでした（ブラウザの保存領域がいっぱいかもしれません）"),
@@ -149,20 +166,21 @@ export default function Home() {
 
   const openBoard = async (id: string) => {
     if (busy || id === current?.id) return;
+    const seq = ++loadSeqRef.current;
     try {
       const saved = parseSaved(await loadBoard(id));
+      if (seq !== loadSeqRef.current) return; // 読み込み中に、別のボードが選ばれた
       if (!saved) throw new Error("broken");
-      setCurrent({ id, saved });
-      rememberBoard(id);
+      show({ id, saved });
     } catch {
-      setStorageError("ボードを開けませんでした");
+      if (seq === loadSeqRef.current) setStorageError("ボードを開けませんでした");
     }
   };
 
   const newBoard = () => {
-    if (busy) return;
-    setCurrent({ id: newBoardId() });
-    rememberBoard(null);
+    if (busy || !boardsRef.current.some(({ id }) => id === currentIdRef.current)) return; // すでに新しいボードを開いている
+    loadSeqRef.current++;
+    show({ id: newBoardId() });
   };
 
   const renameBoard = (id: string, title: string) => {
@@ -179,8 +197,8 @@ export default function Home() {
     updateBoards((list) => list.filter((board) => board.id !== id));
     deleteBoard(id).catch(() => setStorageError("ボードを削除できませんでした"));
     if (id === current?.id) {
-      setCurrent({ id: newBoardId() });
-      rememberBoard(null);
+      loadSeqRef.current++;
+      show({ id: newBoardId() });
     }
   };
 
@@ -205,6 +223,7 @@ export default function Home() {
         saved={current.saved}
         onSave={(data) => save(currentId, data)}
         onBusyChange={setBusy}
+        flushSaveRef={flushSaveRef}
       />
     </div>
   );
@@ -224,15 +243,18 @@ function associateCards(cards: Card[], lineIds: string[]): BoardCard[] {
  *          → useSpeech（ブラウザの音声認識）が話の切れ目で区切る ─┐
  *   録音ファイル → /api/transcribe（Gemini）──────────────────┴→ /api/analyze（Geminiで文脈理解）→ Board
  */
-function Workspace({ saved, onSave, onBusyChange }: {
+function Workspace({ saved, onSave, onBusyChange, flushSaveRef }: {
   saved?: SavedBoard;
   /** 中身が変わったとき（少し待ってまとめて呼ぶ） */
   onSave: (data: SavedBoard) => void;
   /** 録音中・AIの処理中か（その間はほかのボードに切り替えない） */
   onBusyChange: (busy: boolean) => void;
+  /** 待っている保存をすぐ書く関数を、ここに入れる（ボードを切り替える前に呼ばれる） */
+  flushSaveRef: RefObject<() => void>;
 }) {
   const [initial] = useState(() => ({
     cards: saved?.cards ?? [], links: saved?.links ?? [], lines: saved?.lines ?? [], sections: saved?.sections ?? [],
+    failedChunks: saved?.failedChunks ?? {}, failedRebuild: saved?.failedRebuild ?? null,
   }));
   const [cards, setCards] = useState<BoardCard[]>(initial.cards);
   const [links, setLinks] = useState<Link[]>(initial.links);
@@ -246,8 +268,8 @@ function Workspace({ saved, onSave, onBusyChange }: {
   const [sections, setSections] = useState<BoardSection[]>(initial.sections);
   const [fileStatus, setFileStatus] = useState<string | FileAnalysis | null>(null);
   const [fileBusy, setFileBusy] = useState(false);
-  const [failedChunks, setFailedChunks] = useState<Record<string, FailedChunk>>({});
-  const [failedRebuild, setFailedRebuild] = useState<{ lineIds: string[]; message: string } | null>(null);
+  const [failedChunks, setFailedChunks] = useState<Record<string, FailedChunk>>(initial.failedChunks);
+  const [failedRebuild, setFailedRebuild] = useState<FailedRebuild | null>(initial.failedRebuild);
   const [failedRelations, setFailedRelations] = useState<Record<string, { cardIds: string[]; message: string; retry: () => void }>>({});
   const [tab, setTab] = useState<"transcript" | "relations">("transcript");
   const [copyStatus, setCopyStatus] = useState("");
@@ -277,6 +299,7 @@ function Workspace({ saved, onSave, onBusyChange }: {
   const onSaveRef = useRef(onSave);
   useEffect(() => { onSaveRef.current = onSave; }, [onSave]);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const failuresRef = useRef({ chunks: initial.failedChunks, rebuild: initial.failedRebuild });
   const saveNow = useCallback(() => {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = null;
@@ -289,6 +312,10 @@ function Workspace({ saved, onSave, onBusyChange }: {
       manualLinkPairs: [...manualLinkPairsRef.current],
       layout: layoutRef.current,
       sections: sectionsRef.current,
+      // 再分析の途中だった区間も、失敗したままの区間として残す
+      failedChunks: Object.fromEntries(Object.entries(failuresRef.current.chunks)
+        .map(([id, { text, lineIds, mic }]) => [id, { text, lineIds, mic }])),
+      failedRebuild: failuresRef.current.rebuild,
     });
   }, []);
   const scheduleSave = useCallback(() => {
@@ -296,20 +323,23 @@ function Workspace({ saved, onSave, onBusyChange }: {
     saveTimerRef.current = setTimeout(saveNow, SAVE_DELAY_MS);
   }, [saveNow]);
   useEffect(() => {
+    failuresRef.current = { chunks: failedChunks, rebuild: failedRebuild };
     const unchanged = cards === initial.cards && links === initial.links && lines === initial.lines
-      && sections === initial.sections;
+      && sections === initial.sections && failedChunks === initial.failedChunks && failedRebuild === initial.failedRebuild;
     if (unchanged) return; // 開いただけでは保存しない
     scheduleSave();
-  }, [cards, links, lines, sections, initial, scheduleSave]);
+  }, [cards, links, lines, sections, failedChunks, failedRebuild, initial, scheduleSave]);
   // 待っている保存は、ページを閉じる・ほかのボードに切り替えるときにすぐ書く
   useEffect(() => {
     const flushPending = () => { if (saveTimerRef.current) saveNow(); };
+    flushSaveRef.current = flushPending;
     window.addEventListener("pagehide", flushPending);
     return () => {
       window.removeEventListener("pagehide", flushPending);
       flushPending();
+      flushSaveRef.current = () => {};
     };
-  }, [saveNow]);
+  }, [saveNow, flushSaveRef]);
   const changeLayout = useCallback((layout: BoardLayout) => {
     layoutRef.current = layout;
     scheduleSave();
