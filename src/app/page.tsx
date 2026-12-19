@@ -277,6 +277,8 @@ function Workspace({ saved, onSave, onBusyChange, flushSaveRef }: {
   const [sensitivity, setSensitivity] = useState(0.5);
   const [micId, setMicId] = useState(""); // 空なら既定のマイク
   const [micStarting, setMicStarting] = useState(false);
+  const [micSwitching, setMicSwitching] = useState(false);
+  const [micNotice, setMicNotice] = useState<string | null>(null);
   const micStartingRef = useRef(false);
   const cardsRef = useRef<BoardCard[]>(initial.cards);
   const openCardIdRef = useRef<string | null>(null);
@@ -768,6 +770,32 @@ function Workspace({ saved, onSave, onBusyChange, flushSaveRef }: {
       setMicStarting(false);
     }
   };
+  /** マイクを選ぶ。録音中なら、録音を止めずにその場で差し替える */
+  const changeMic = async (id: string) => {
+    if (!recording) {
+      setMicId(id);
+      return;
+    }
+    setMicNotice(null); // 前の切り替えのお知らせは消す
+    setMicSwitching(true);
+    let switched = false;
+    try {
+      switched = await mic.switchDevice(id);
+    } finally {
+      setMicSwitching(false); // 失敗・時間切れでも、マイクの選択欄をまた使えるようにする
+    }
+    if (!switched) return;
+    setMicId(id);
+    const index = mic.devices.findIndex((d) => d.deviceId === id);
+    const name = id ? mic.devices[index]?.label || `マイク ${index + 1}` : "既定のマイク";
+    setMicNotice(`マイクを「${name}」に切り替えました。切り替えた瞬間の発言は、文字にならないことがあります。`);
+  };
+  useEffect(() => {
+    if (!micNotice) return;
+    const timer = setTimeout(() => setMicNotice(null), 8000);
+    return () => clearTimeout(timer);
+  }, [micNotice]);
+
   // エラーなどで音声認識が止まったら、マイクも閉じる
   const wasListening = useRef(false);
   useEffect(() => {
@@ -900,8 +928,9 @@ function Workspace({ saved, onSave, onBusyChange, flushSaveRef }: {
         )}
         <select
           value={micId}
-          onChange={(e) => setMicId(e.target.value)}
-          disabled={recording || micStarting}
+          onChange={(e) => void changeMic(e.target.value)}
+          disabled={micStarting || micSwitching}
+          title={recording ? "録音中も切り替えられます（切り替えた瞬間の発言は、文字にならないことがあります）" : undefined}
           className="max-w-48 rounded border border-gray-300 px-2 py-2 text-sm dark:border-gray-600 dark:bg-gray-900"
           aria-label="使うマイク"
         >
@@ -976,6 +1005,11 @@ function Workspace({ saved, onSave, onBusyChange, flushSaveRef }: {
           </p>
         )}
       </div>
+      {(micSwitching || micNotice) && (
+        <p role="status" className="bg-amber-50 px-4 py-2 text-sm text-amber-900">
+          {micSwitching ? "マイクを切り替えています…（この間の発言は、文字にならないことがあります）" : micNotice}
+        </p>
+      )}
       {error && <p className="bg-red-100 px-4 py-2 text-sm text-red-800">{error}</p>}
       {Object.entries(failedRelations).map(([key, failure]) =>
         failure.cardIds.some((id) => cards.some((card) => card.id === id)) && (
