@@ -15,6 +15,7 @@ import {
   type AnalyzeRequest,
   type AnalyzeResponse,
   type Card,
+  type ConnectSectionsRequest,
   type ReviewLinksRequest,
 } from "./schema";
 
@@ -38,6 +39,7 @@ async function generate(ai: GoogleGenAI, params: Omit<GenerateContentParameters,
   const attempts = [MODEL, FALLBACK_MODEL, MODEL];
   let lastError: unknown;
   for (const [i, model] of attempts.entries()) {
+    params.config?.abortSignal?.throwIfAborted();
     try {
       // 予備のモデルは考える量の設定に対応していないことがあるので外す
       const config = model === MODEL ? params.config : { ...params.config, thinkingConfig: undefined };
@@ -118,7 +120,7 @@ function jsonSchema(schema: z.ZodType) {
 
 const ANALYSIS_JSON_SCHEMA = jsonSchema(GeminiAnalysis);
 
-export async function analyzeWithGemini(ai: GoogleGenAI, req: AnalyzeRequest): Promise<AnalyzeResponse> {
+export async function analyzeWithGemini(ai: GoogleGenAI, req: AnalyzeRequest, signal: AbortSignal): Promise<AnalyzeResponse> {
   const rebuilding = req.mode === "rebuild";
   const response = await generate(ai, {
     contents: JSON.stringify({
@@ -128,6 +130,7 @@ export async function analyzeWithGemini(ai: GoogleGenAI, req: AnalyzeRequest): P
       manuallyHandled: rebuilding ? req.manuallyHandled : undefined,
     }),
     config: {
+      abortSignal: signal,
       systemInstruction: rebuilding
         ? `${ANALYZE_INSTRUCTION}
 
@@ -158,10 +161,11 @@ function linesOf(req: AnalyzeRequest): string[] {
 const ReviewedLinks = z.object({ links: z.array(Link.pick({ from: true, to: true, type: true })) });
 const REVIEW_LINKS_JSON_SCHEMA = jsonSchema(ReviewedLinks);
 
-export async function reviewLinksWithGemini(ai: GoogleGenAI, req: ReviewLinksRequest): Promise<Link[]> {
+export async function reviewLinksWithGemini(ai: GoogleGenAI, req: ReviewLinksRequest, signal: AbortSignal): Promise<Link[]> {
   const response = await generate(ai, {
     contents: JSON.stringify(req),
     config: {
+      abortSignal: signal,
       systemInstruction: `編集後の card と neighbors の内容を読み、既存の links を見直す。
 card と、その付箋が元からつながっていた相手との関係だけを調べる。neighbors 同士には矢印を作らない。
 根拠が残る関係は維持し、関係の種類や向きが変われば変更し、根拠がなくなったものは省く。
@@ -175,6 +179,32 @@ contrast は対比で、向きは問わず一組につき一つだけ。維持�
     },
   });
   return resolveReviewedLinks(req, ReviewedLinks.parse(JSON.parse(response.text ?? "{}")).links);
+}
+
+export async function connectSectionsWithGemini(ai: GoogleGenAI, req: ConnectSectionsRequest, signal: AbortSignal) {
+  const response = await generate(ai, {
+    contents: JSON.stringify(req),
+    config: {
+      abortSignal: signal,
+      systemInstruction: `録音の異なる区間にある付箋同士の関係を判定してください。
+sectionCards が今回の区間、before と after がその前後の区間です。
+必ず片方を sectionCards、もう片方を before または after から選び、付箋の id をそのまま使います。
+cause は原因から結果、example は一般論から具体例、supplement は補足する側から補足される側、contrast は対比です。
+明確な関係だけを links に返し、共通の話題に触れているだけなら矢印を作らないでください。`,
+      responseMimeType: "application/json",
+      responseJsonSchema: REVIEW_LINKS_JSON_SCHEMA,
+      temperature: 0.2,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+    },
+  });
+  return ReviewedLinks.parse(JSON.parse(response.text ?? "{}")).links;
+}
+
+export function resolveSectionLinks(req: ConnectSectionsRequest, links: z.infer<typeof ReviewedLinks>["links"]): Link[] {
+  const section = new Set(req.sectionCards.map(({ id }) => id));
+  const context = new Set([...req.before, ...req.after].map(({ id }) => id).filter((id) => !section.has(id)));
+  return resolveProposedLinks(links.filter(({ from, to }) =>
+    (section.has(from) && context.has(to)) || (section.has(to) && context.has(from))));
 }
 
 export function resolveReviewedLinks(req: ReviewLinksRequest, links: z.infer<typeof ReviewedLinks>["links"]): Link[] {
@@ -235,25 +265,28 @@ function toResponse(raw: z.infer<typeof GeminiAnalysis>, req: AnalyzeRequest): A
 
   const known = new Set(req.recentCards.map((c) => c.id));
   const resolve = (id: string) => idMap.get(id) ?? (known.has(id) ? id : null);
-  const links: Link[] = [];
+  const links: z.infer<typeof ReviewedLinks>["links"] = [];
   for (const l of raw.links) {
     const from = resolve(l.from);
     const to = resolve(l.to);
     if (!from || !to || from === to) continue;
     if (!idMap.has(l.from) && !idMap.has(l.to)) continue; // 既存どうしの矢印は今回は作らない
-    links.push({ id: `link-${from}-${to}-${l.type}`, from, to, type: l.type, status: "proposed" });
+    links.push({ from, to, type: l.type });
   }
+  return { cards, links: resolveProposedLinks(links), corrections: acceptCorrections(raw.corrections, lines) };
+}
+
+function resolveProposedLinks(links: z.infer<typeof ReviewedLinks>["links"]): Link[] {
   const causalPairs = new Set(links.filter((link) => link.type === "cause").map(({ from, to }) => JSON.stringify([from, to])));
   const seen = new Set<string>();
-  const validLinks = links.filter(({ from, to, type }) => {
+  return links.filter(({ from, to, type }) => {
     if (type === "cause" && causalPairs.has(JSON.stringify([to, from]))) return false;
     const endpoints = type === "contrast" ? [from, to].sort() : [from, to];
     const key = JSON.stringify([type, ...endpoints]);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
-  });
-  return { cards, links: validLinks, corrections: acceptCorrections(raw.corrections, lines) };
+  }).map(({ from, to, type }) => ({ id: `link-${from}-${to}-${type}`, from, to, type, status: "proposed" }));
 }
 
 /* ------------------------------------------------------------------ */
