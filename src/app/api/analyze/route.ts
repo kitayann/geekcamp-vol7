@@ -48,8 +48,13 @@ export async function POST(request: Request) {
       const proposed = ai ? await connectSectionsWithGemini(ai, input, signal) : mockConnectSections(input);
       return Response.json(AnalyzeResponse.parse({ cards: [], links: resolveSectionLinks(input, proposed) }), { headers });
     }
-    const result = ai ? await analyzeWithGemini(ai, input, signal) : mockAnalyze(input);
-    return Response.json(AnalyzeResponse.parse(result), { headers });
+    const result = AnalyzeResponse.parse(ai ? await analyzeWithGemini(ai, input, signal) : mockAnalyze(input));
+    // 「付箋が出ない」ときに、AIが0枚で返したのか、画面側で消えたのかを見分けるための記録
+    const sentenceCount = input.mode === "rebuild" ? input.lines.length : input.lines?.length ?? 1;
+    console.info(
+      `[analyze] ${input.mode ?? "chunk"}（${headers["x-analyzer"]}）: ${sentenceCount}文 → 付箋${result.cards.length}枚・矢印${result.links.length}本`,
+    );
+    return Response.json(result, { headers });
   } catch (e) {
     if (timeout.aborted) {
       return Response.json({ error: "AI分析が時間内に完了しませんでした。もう一度お試しください" }, { status: 504 });

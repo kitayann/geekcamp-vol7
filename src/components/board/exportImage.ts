@@ -100,11 +100,17 @@ export async function saveBoardImage(board: HTMLElement) {
     }];
   });
 
+  // 「ここから新しく始める」の区切り線
+  const dividers = Array.from(viewport.querySelectorAll<HTMLElement>("[data-image-divider]")).map((divider) => ({
+    rect: toBoard(divider.getBoundingClientRect()),
+    label: divider.dataset.label ?? "",
+  }));
+
   let left = Infinity;
   let top = Infinity;
   let right = -Infinity;
   let bottom = -Infinity;
-  for (const { rect } of [...notes, ...edges]) {
+  for (const { rect } of [...notes, ...edges, ...dividers]) {
     left = Math.min(left, rect.x);
     top = Math.min(top, rect.y);
     right = Math.max(right, rect.x + rect.width);
@@ -130,6 +136,28 @@ export async function saveBoardImage(board: HTMLElement) {
   context.scale(scale, scale);
   context.translate(PADDING - left, PADDING - top);
   context.textBaseline = "middle";
+
+  for (const divider of dividers) {
+    const { x, y, width, height } = divider.rect;
+    const middle = y + height / 2;
+    context.font = "700 12px sans-serif";
+    context.textAlign = "left";
+    const labelWidth = context.measureText(divider.label).width + 24;
+    context.strokeStyle = "#9ca3af";
+    context.lineWidth = 2;
+    context.setLineDash([6, 5]);
+    context.beginPath();
+    context.moveTo(x + labelWidth + 8, middle);
+    context.lineTo(x + width, middle);
+    context.stroke();
+    context.setLineDash([]);
+    context.fillStyle = "#f3f4f6";
+    context.beginPath();
+    context.roundRect(x, middle - 11, labelWidth, 22, 11);
+    context.fill();
+    context.fillStyle = "#374151";
+    context.fillText(divider.label, x + 12, middle);
+  }
 
   for (const edge of edges) {
     context.strokeStyle = edge.color;
