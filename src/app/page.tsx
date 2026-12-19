@@ -356,9 +356,14 @@ export default function Home() {
       setMicId(id);
       return;
     }
+    setMicNotice(null); // 前の切り替えのお知らせは消す
     setMicSwitching(true);
-    const switched = await mic.switchDevice(id);
-    setMicSwitching(false);
+    let switched = false;
+    try {
+      switched = await mic.switchDevice(id);
+    } finally {
+      setMicSwitching(false); // 失敗・時間切れでも、マイクの選択欄をまた使えるようにする
+    }
     if (!switched) return;
     setMicId(id);
     const index = mic.devices.findIndex((d) => d.deviceId === id);

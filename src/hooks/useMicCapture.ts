@@ -32,6 +32,11 @@ const VOICE_THRESHOLD = 0.01;
 /** 感度（0〜1）を、音を持ち上げる倍率（1〜16倍）に直す */
 const gainOf = (sensitivity: number) => Math.pow(16, sensitivity);
 
+/** 録音中にマイクを替えるとき、新しいマイクが開くのをこれだけ待つ */
+const SWITCH_TIMEOUT_MS = 8000;
+
+const release = (stream: MediaStream) => stream.getTracks().forEach((track) => track.stop());
+
 /** マイクを開くときの設定 */
 const audioConstraints = (deviceId?: string): MediaTrackConstraints => ({
   deviceId: deviceId ? { exact: deviceId } : undefined,
@@ -171,7 +176,7 @@ export function useMicCapture({ sensitivity, deviceId }: Options) {
 
   /**
    * 録音中にマイクを替える。新しいマイクを開けてから入口だけ差し替えるので、音声認識は止まらない
-   * 失敗したときは前のマイクのまま続け、false を返す
+   * 失敗した・時間がかかりすぎたときは、前のマイクのまま続け、false を返す（開いた新しいマイクは必ず閉じる）
    */
   const switchSeqRef = useRef(0);
   const switchDevice = useCallback(async (nextDeviceId: string) => {
@@ -179,27 +184,51 @@ export function useMicCapture({ sensitivity, deviceId }: Options) {
     const gain = gainRef.current;
     if (!capture?.context || !capture.source || !gain) return false;
     const seq = ++switchSeqRef.current;
+    setError(null); // 前の切り替えのエラーは消す
+    const current = () => captureRef.current === capture && seq === switchSeqRef.current;
+    const fail = (message: string) => {
+      if (current()) setError(message);
+      return false;
+    };
+
+    // マイクが開くのを待つ。時間がかかりすぎたらあきらめ、あとから開いたマイクはすぐ閉じる
+    const request = navigator.mediaDevices.getUserMedia({ audio: audioConstraints(nextDeviceId) });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), SWITCH_TIMEOUT_MS); });
+    let stream: MediaStream | null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints(nextDeviceId) });
-      // 待っている間に録音が止まった・もっと新しい切り替えが始まったときは使わない
-      if (captureRef.current !== capture || seq !== switchSeqRef.current || !capture.context) {
-        stream.getTracks().forEach((track) => track.stop());
-        return false;
-      }
-      const source = capture.context.createMediaStreamSource(stream);
-      source.connect(gain);
-      capture.source?.disconnect();
-      capture.stream?.getTracks().forEach((track) => track.stop());
-      capture.stream = stream;
-      capture.source = source;
-      setError(null);
-      return true;
+      stream = await Promise.race([request, timedOut]);
     } catch {
-      if (captureRef.current === capture && seq === switchSeqRef.current) {
-        setError("マイクを切り替えられませんでした。前のマイクのまま録音を続けます");
-      }
+      return fail("マイクを切り替えられませんでした。前のマイクのまま録音を続けます");
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!stream) {
+      request.then(release, () => {});
+      return fail("新しいマイクの準備に時間がかかったため、切り替えをやめました。前のマイクのまま録音を続けます");
+    }
+    // 待っている間に録音が止まった・もっと新しい切り替えが始まったときは使わない
+    if (!current() || !capture.context) {
+      release(stream);
       return false;
     }
+
+    // 新しいマイクをつなぎ終えるまで、前のマイクはつないだままにしておく
+    let source: MediaStreamAudioSourceNode | undefined;
+    try {
+      source = capture.context.createMediaStreamSource(stream);
+      source.connect(gain);
+    } catch {
+      source?.disconnect();
+      release(stream);
+      return fail("マイクを切り替えられませんでした。前のマイクのまま録音を続けます");
+    }
+    capture.source?.disconnect();
+    if (capture.stream) release(capture.stream);
+    capture.stream = stream;
+    capture.source = source;
+    setError(null);
+    return true;
   }, []);
 
   useEffect(() => stop, [stop]);
