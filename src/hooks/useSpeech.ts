@@ -59,6 +59,16 @@ const END_MARK = /[。！？!?]$/;
 const SENTENCE_BREAK = /(?<=[^\x00-\x7F])[\s　]+(?=[^\x00-\x7F])|(?<=[。！？!?])(?![。！？!?])/;
 const NETWORK_RETRY_DELAYS = [1000, 2000, 4000];
 
+/**
+ * 短い切れ端をつなげるときの区切り。
+ * 日本語どうしの境目は区切りなしでつなげ、英単語がからむ境目だけ空白を残す。
+ */
+function joinFragment(head: string, piece: string): string {
+  if (!head) return piece;
+  const needsSpace = /[\x00-\x7F]$/.test(head) || /^[\x00-\x7F]/.test(piece);
+  return needsSpace ? `${head} ${piece}` : `${head}${piece}`;
+}
+
 function detachRecognition(rec: Recognition) {
   rec.onstart = null;
   rec.onaudiostart = null;
@@ -166,10 +176,10 @@ export function useSpeech({ chunkMs = 10_000, onChunk, onLine, onFinish }: Optio
       .filter(Boolean);
     for (const piece of pieces) {
       if (piece.length <= MIN_SENTENCE_CHARS && !END_MARK.test(piece)) {
-        headRef.current += `${piece}、`;
+        headRef.current = joinFragment(headRef.current, piece);
         continue;
       }
-      const sentence = headRef.current + piece;
+      const sentence = joinFragment(headRef.current, piece);
       headRef.current = "";
       addSentence(sentence);
     }
